@@ -1,15 +1,64 @@
 -- pg_ambit 1.0 -> 1.1 extension upgrade script
+-- Handles upgrading ANY pg_ambit 1.0 snapshot (early v0.1/v0.2 1.0 AND v0.3 1.0)
+-- cleanly and idempotently to 100% catalog and ACL parity with fresh 1.1.
 
--- 1. Schema additions
-ALTER TABLE ambit.table_policies
-    ADD COLUMN IF NOT EXISTS created_by_column text NULL;
-
+-- ============================================================================
+-- 1. Schema & Catalog Table Additions (defensive across all 1.0 snapshots)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS ambit_sys.postgrest_schemas (
     schema_name name PRIMARY KEY
 );
 REVOKE ALL ON TABLE ambit_sys.postgrest_schemas FROM PUBLIC;
 
--- 2. Pre-installed generic ambit.can_batch (fail-closed)
+ALTER TABLE ambit.table_policies
+    ADD COLUMN IF NOT EXISTS creator_role_key  text NULL,
+    ADD COLUMN IF NOT EXISTS owner_column      text NULL,
+    ADD COLUMN IF NOT EXISTS created_by_column text NULL;
+
+ALTER TABLE ambit.column_policies
+    ADD COLUMN IF NOT EXISTS action_keys text[] NULL;
+
+ALTER TABLE ambit.actions
+    ADD COLUMN IF NOT EXISTS allowed_grant_roles text[]  NULL,
+    ADD COLUMN IF NOT EXISTS allow_catalog_ops   boolean NOT NULL DEFAULT false;
+
+-- ============================================================================
+-- 2. Runtime & Action C/SQL Functions (CREATE OR REPLACE for stable signatures)
+-- ============================================================================
+CREATE OR REPLACE FUNCTION ambit.is_owner(p_owner_principal text)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'ambit_is_owner'
+LANGUAGE C STABLE;
+
+CREATE OR REPLACE FUNCTION ambit.postgrest_pre_request()
+RETURNS void
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, ambit
+AS $$
+DECLARE
+    v_claims_raw text;
+    v_sub        text;
+BEGIN
+    v_claims_raw := pg_catalog.current_setting('request.jwt.claims', true);
+    IF v_claims_raw IS NULL OR v_claims_raw = '' THEN
+        RETURN;
+    END IF;
+    v_sub := (v_claims_raw::jsonb) ->> 'sub';
+    IF v_sub IS NOT NULL AND v_sub <> '' THEN
+        PERFORM ambit.set_principal(v_sub);
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION ambit.can(
+    p_permission_key text,
+    p_resource_id    text
+)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'ambit_can_self'
+LANGUAGE C STABLE;
+
 CREATE OR REPLACE FUNCTION ambit.can_batch(
     p_permissions  text[],
     p_resource_ids text[]
@@ -38,8 +87,177 @@ BEGIN
 END;
 $$;
 
--- 3. Extend ambit.action_grant with optional 6th arg p_require_same_ancestor_type
-DROP FUNCTION ambit.action_grant(text, text, text, timestamptz, timestamptz);
+CREATE OR REPLACE FUNCTION ambit.action_revoke(
+    p_resource_id      text,
+    p_target_principal text,
+    p_role_key         text DEFAULT NULL
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_revoke'
+LANGUAGE C VOLATILE;
+
+CREATE OR REPLACE FUNCTION ambit.action_list_grants(
+    p_resource_id text
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_list_grants'
+LANGUAGE C STABLE;
+
+CREATE OR REPLACE FUNCTION ambit.action_create_resource(
+    p_resource_id   text,
+    p_resource_type text,
+    p_parent_id     text,
+    p_display_name  text DEFAULT NULL
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_create_resource'
+LANGUAGE C VOLATILE;
+
+CREATE OR REPLACE FUNCTION ambit.action_move_resource(
+    p_resource_id   text,
+    p_new_parent_id text
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_move_resource'
+LANGUAGE C VOLATILE;
+
+CREATE OR REPLACE FUNCTION ambit.action_set_resource_active(
+    p_resource_id text,
+    p_is_active   boolean
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_set_resource_active'
+LANGUAGE C VOLATILE;
+
+CREATE OR REPLACE FUNCTION ambit.action_update_resource_name(
+    p_resource_id text,
+    p_name        text
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_update_resource_name'
+LANGUAGE C VOLATILE;
+
+CREATE OR REPLACE FUNCTION ambit.action_upsert_principal(
+    p_principal_id text,
+    p_kind         text,
+    p_display_name text    DEFAULT NULL,
+    p_is_active    boolean DEFAULT true
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_upsert_principal'
+LANGUAGE C VOLATILE;
+
+CREATE OR REPLACE FUNCTION ambit.action_add_group_member(
+    p_group_id  text,
+    p_member_id text
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_add_group_member'
+LANGUAGE C VOLATILE;
+
+CREATE OR REPLACE FUNCTION ambit.action_remove_group_member(
+    p_group_id  text,
+    p_member_id text
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_remove_group_member'
+LANGUAGE C VOLATILE;
+
+CREATE OR REPLACE FUNCTION ambit.action_upsert_role(
+    p_role_key        text,
+    p_permission_keys text[],
+    p_display_name    text DEFAULT NULL
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_upsert_role'
+LANGUAGE C VOLATILE;
+
+CREATE OR REPLACE FUNCTION ambit.action_delete_role(
+    p_role_key text
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_delete_role'
+LANGUAGE C VOLATILE;
+
+CREATE OR REPLACE FUNCTION ambit.action_query_grants(
+    p_resource_ids text[] DEFAULT NULL,
+    p_subject_ids  text[] DEFAULT NULL,
+    p_role_keys    text[] DEFAULT NULL
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_query_grants'
+LANGUAGE C STABLE;
+
+CREATE OR REPLACE FUNCTION ambit.action_list_group_members(
+    p_group_ids  text[] DEFAULT NULL,
+    p_member_ids text[] DEFAULT NULL
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_list_group_members'
+LANGUAGE C STABLE;
+
+CREATE OR REPLACE FUNCTION ambit.action_list_principals(
+    p_principal_ids text[] DEFAULT NULL,
+    p_kind          text   DEFAULT NULL
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_list_principals'
+LANGUAGE C STABLE;
+
+CREATE OR REPLACE FUNCTION ambit.action_list_roles(
+    p_role_keys text[] DEFAULT NULL
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_list_roles'
+LANGUAGE C STABLE;
+
+CREATE OR REPLACE FUNCTION ambit.action_list_resources(
+    p_resource_ids  text[] DEFAULT NULL,
+    p_parent_id     text   DEFAULT NULL,
+    p_resource_type text   DEFAULT NULL
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_list_resources'
+LANGUAGE C STABLE;
+
+CREATE OR REPLACE FUNCTION ambit.action_get_subtree_resource_ids(
+    p_root_resource_id text
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_get_subtree_resource_ids'
+LANGUAGE C STABLE;
+
+CREATE OR REPLACE FUNCTION ambit.action_revoke_grants(
+    p_resource_ids text[] DEFAULT NULL,
+    p_subject_ids  text[] DEFAULT NULL,
+    p_role_keys    text[] DEFAULT NULL
+)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'ambit_action_revoke_grants'
+LANGUAGE C VOLATILE;
+
+CREATE OR REPLACE FUNCTION ambit_sys.enforce_delete_after()
+RETURNS trigger
+AS 'MODULE_PATHNAME', 'ambit_enforce_delete_after'
+LANGUAGE C;
+
+-- ============================================================================
+-- 3. Drop & Recreate Evolved-Signature Functions (handles any 1.0 snapshot)
+-- ============================================================================
+DO $$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN
+        SELECT p.oid::regprocedure AS sig
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'ambit'
+          AND p.proname IN ('action_grant', 'set_column_policy', 'register_action', 'protect_table')
+    LOOP
+        EXECUTE pg_catalog.format('DROP FUNCTION %s', r.sig);
+    END LOOP;
+END $$;
 
 CREATE FUNCTION ambit.action_grant(
     p_resource_id                text,
@@ -53,7 +271,83 @@ RETURNS jsonb
 AS 'MODULE_PATHNAME', 'ambit_action_grant'
 LANGUAGE C VOLATILE;
 
--- 4. Declarative catalog & column policy helpers + 4-arg set_column_policy overload
+CREATE FUNCTION ambit.set_column_policy(
+    p_table             regclass,
+    p_column_name       text,
+    p_mode              text   DEFAULT 'permission',
+    p_update_permission text   DEFAULT NULL,
+    p_action_key        text   DEFAULT NULL,
+    p_action_keys       text[] DEFAULT NULL
+)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = pg_catalog, ambit, ambit_sys
+AS $$
+BEGIN
+    INSERT INTO ambit.column_policies (
+        table_regclass, column_name, mode, update_permission, action_key, action_keys
+    ) VALUES (
+        p_table, p_column_name, p_mode, p_update_permission, p_action_key, p_action_keys
+    )
+    ON CONFLICT (table_regclass, column_name) DO UPDATE
+    SET mode              = EXCLUDED.mode,
+        update_permission = EXCLUDED.update_permission,
+        action_key        = EXCLUDED.action_key,
+        action_keys       = EXCLUDED.action_keys;
+
+    UPDATE ambit_sys.state SET policy_version = policy_version + 1;
+END;
+$$;
+
+CREATE FUNCTION ambit.set_column_policy(
+    regclass,
+    text,
+    text,
+    text[]
+)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = pg_catalog, ambit, ambit_sys
+AS $$
+BEGIN
+    IF $3 IS DISTINCT FROM 'action_only' THEN
+        RAISE EXCEPTION 'ambit.set_column_policy(table, column, mode, action_keys[]) requires mode = ''action_only'', got %', COALESCE($3, 'NULL')
+            USING ERRCODE = '22023';
+    END IF;
+    PERFORM ambit.set_column_policy($1, $2, $3, NULL::text, NULL::text, $4);
+END;
+$$;
+
+CREATE FUNCTION ambit.register_action(
+    p_action_key          text,
+    p_required_permission text,
+    p_handler_sql         text,
+    p_allowed_grant_roles text[]  DEFAULT NULL,
+    p_allow_catalog_ops   boolean DEFAULT false
+)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = pg_catalog, ambit, ambit_sys
+AS $$
+BEGIN
+    INSERT INTO ambit.actions (
+        action_key, required_permission, handler_sql, allowed_grant_roles, allow_catalog_ops
+    ) VALUES (
+        p_action_key, p_required_permission, p_handler_sql, p_allowed_grant_roles, COALESCE(p_allow_catalog_ops, false)
+    )
+    ON CONFLICT (action_key) DO UPDATE
+    SET required_permission = EXCLUDED.required_permission,
+        handler_sql         = EXCLUDED.handler_sql,
+        allowed_grant_roles = EXCLUDED.allowed_grant_roles,
+        allow_catalog_ops   = EXCLUDED.allow_catalog_ops;
+
+    UPDATE ambit_sys.state SET policy_version = policy_version + 1;
+END;
+$$;
+
+-- ============================================================================
+-- 4. Declarative Catalog & Column Policy Helpers
+-- ============================================================================
 CREATE OR REPLACE FUNCTION ambit.define_resource_type(
     p_id              text,
     p_allowed_parents text[] DEFAULT '{}'::text[]
@@ -112,25 +406,6 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION ambit.set_column_policy(
-    regclass,
-    text,
-    text,
-    text[]
-)
-RETURNS void
-LANGUAGE plpgsql
-SET search_path = pg_catalog, ambit, ambit_sys
-AS $$
-BEGIN
-    IF $3 IS DISTINCT FROM 'action_only' THEN
-        RAISE EXCEPTION 'ambit.set_column_policy(table, column, mode, action_keys[]) requires mode = ''action_only'', got %', COALESCE($3, 'NULL')
-            USING ERRCODE = '22023';
-    END IF;
-    PERFORM ambit.set_column_policy($1, $2, $3, NULL::text, NULL::text, $4);
-END;
-$$;
-
 CREATE OR REPLACE FUNCTION ambit.set_immutable_columns(
     p_table   regclass,
     p_columns text[]
@@ -180,7 +455,9 @@ BEGIN
 END;
 $$;
 
--- 5. Automatic delegate role grants & PostgREST bootstrap
+-- ============================================================================
+-- 5. Automatic Delegate Role Grants & PostgREST Bootstrap
+-- ============================================================================
 CREATE OR REPLACE FUNCTION ambit.grant_delegate_access(
     p_table regclass,
     p_role  name DEFAULT NULL
@@ -378,9 +655,9 @@ BEGIN
 END;
 $$;
 
--- 6. Extend ambit.protect_table with p_created_by_column & p_grant_delegates
-DROP FUNCTION ambit.protect_table(regclass, text, text, text, text, text, text, boolean, text, regclass, jsonb, text, text);
-
+-- ============================================================================
+-- 6. Recreate ambit.protect_table with p_created_by_column & p_grant_delegates
+-- ============================================================================
 CREATE FUNCTION ambit.protect_table(
     p_table                     regclass,
     p_resource_type             text,
@@ -534,20 +811,61 @@ BEGIN
 END;
 $$;
 
--- 7. Strict least-privilege function ACLs (explicitly revoke PUBLIC on all new/recreated functions)
-REVOKE ALL ON FUNCTION ambit.can_batch(text[], text[]) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ambit.action_grant(text, text, text, timestamptz, timestamptz, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ambit.define_resource_type(text, text[]) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ambit.define_role(text, text[], text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ambit.set_column_policy(regclass, text, text, text[]) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ambit.set_immutable_columns(regclass, text[]) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ambit.set_action_only_columns(regclass, text[], text[], text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ambit.grant_delegate_access(regclass, name) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ambit.sync_delegate_grants(name) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ambit.register_db_role(name, text, text, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ambit.enable_postgrest(name) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ambit.protect_table(regclass, text, text, text, text, text, text, boolean, text, regclass, jsonb, text, text, text, boolean) FROM PUBLIC;
+-- ============================================================================
+-- 7. Strict Least-Privilege Schema & Function ACLs (exact parity with 1.1)
+-- ============================================================================
+REVOKE ALL ON SCHEMA ambit_sys FROM PUBLIC;
+GRANT USAGE ON SCHEMA ambit_sys TO PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA ambit_sys FROM PUBLIC;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ambit_sys FROM PUBLIC;
 
--- Runtime functions explicitly granted to PUBLIC (both fail closed internally!)
+REVOKE ALL ON SCHEMA ambit FROM PUBLIC;
+GRANT USAGE ON SCHEMA ambit TO PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA ambit FROM PUBLIC;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ambit FROM PUBLIC;
+
+GRANT USAGE ON TYPE ambit.ambit_key TO PUBLIC;
+GRANT USAGE ON TYPE ambit.ambit_query TO PUBLIC;
+
+-- Minimal safe runtime API in ambit
+GRANT EXECUTE ON FUNCTION ambit.set_principal(text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.current_principal() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.is_owner(text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.postgrest_pre_request() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.accessible(text, text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.can(text, text, text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.can(text, text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION ambit.can_batch(text[], text[]) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.run(text, jsonb) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.auth_query(text, double precision, bigint, boolean) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION ambit.action_grant(text, text, text, timestamptz, timestamptz, text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_revoke(text, text, text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_list_grants(text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_create_resource(text, text, text, text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_move_resource(text, text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_set_resource_active(text, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_update_resource_name(text, text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_upsert_principal(text, text, text, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_add_group_member(text, text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_remove_group_member(text, text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_upsert_role(text, text[], text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_delete_role(text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_query_grants(text[], text[], text[]) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_list_group_members(text[], text[]) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_list_principals(text[], text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_list_roles(text[]) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_list_resources(text[], text, text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_get_subtree_resource_ids(text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit.action_revoke_grants(text[], text[], text[]) TO PUBLIC;
+
+-- Minimal safe runtime API in ambit_sys
+GRANT EXECUTE ON FUNCTION ambit_sys.ambit_key_in(cstring) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit_sys.ambit_key_out(ambit.ambit_key) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit_sys.ambit_query_in(cstring) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit_sys.ambit_query_out(ambit.ambit_query) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit_sys.key_matches_query(ambit.ambit_key, ambit.ambit_query) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit_sys.key_distance_query(ambit.ambit_key, ambit.ambit_query) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit_sys.enforce_insert() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit_sys.enforce_update() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit_sys.enforce_delete() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit_sys.enforce_delete_after() TO PUBLIC;

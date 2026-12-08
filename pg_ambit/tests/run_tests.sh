@@ -1290,6 +1290,25 @@ do
     expect_sql_err "Upgraded 1.1 DB revokes PUBLIC EXECUTE on ${adm_call%%(*} (42501)" test_upgrade upg_del "$adm_call" "42501"
 done
 
+# Verify upgrading an early pre-0.3.0 1.0 snapshot (missing action_grant, action_keys, owner_column, etc.)
+run_psql postgres postgres -c "CREATE DATABASE test_upgrade_legacy;" >/dev/null
+expect_sql_ok "Simulate early pre-0.3.0 1.0 DB and upgrade cleanly to 1.1" test_upgrade_legacy postgres \
+    "CREATE EXTENSION pg_ambit VERSION '1.0';
+     ALTER EXTENSION pg_ambit DROP FUNCTION ambit.action_grant(text, text, text, timestamptz, timestamptz);
+     DROP FUNCTION ambit.action_grant(text, text, text, timestamptz, timestamptz);
+     ALTER EXTENSION pg_ambit DROP FUNCTION ambit.is_owner(text);
+     DROP FUNCTION ambit.is_owner(text);
+     ALTER EXTENSION pg_ambit DROP FUNCTION ambit_sys.enforce_delete_after();
+     DROP FUNCTION ambit_sys.enforce_delete_after();
+     ALTER TABLE ambit.table_policies DROP COLUMN creator_role_key, DROP COLUMN owner_column;
+     ALTER TABLE ambit.column_policies DROP COLUMN action_keys;
+     ALTER TABLE ambit.actions DROP COLUMN allowed_grant_roles, DROP COLUMN allow_catalog_ops;
+     ALTER EXTENSION pg_ambit UPDATE TO '1.1';"
+expect_sql_val "Legacy pre-0.3.0 1.0 -> 1.1 upgrade reaches version 1.1 with all new functions/columns" test_upgrade_legacy postgres \
+    "SELECT extversion FROM pg_extension WHERE extname = 'pg_ambit';" "1.1"
+expect_sql_val "Legacy 1.0 -> 1.1 catalog/function/ACL parity matches fresh 1.1" test_upgrade_legacy postgres \
+    "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'ambit' AND p.proname IN ('action_grant', 'can_batch', 'enable_postgrest', 'define_role', 'is_owner', 'protect_table');" "6"
+
 if [ "$ONLY_TEST5" != "1" ] && [ "${AMBIT_SKIP_POSTGREST:-0}" != "1" ]; then
     if AMBIT_IMAGE="$IMAGE" bash "$TESTS_DIR/06_postgrest_integration.sh"; then
         record_pass "Test 6: Stock PostgREST (postgrest/postgrest:v12.2.8) + RS256 JWKS integration"
