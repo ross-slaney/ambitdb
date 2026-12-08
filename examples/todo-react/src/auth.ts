@@ -13,7 +13,7 @@ export const userManager = new UserManager({
   response_type: "code",
   scope: "openid profile email",
   userStore: new WebStorageStateStore({ store: window.sessionStorage }),
-  loadUserInfo: false,
+  loadUserInfo: true,
   automaticSilentRenew: false,
   extraQueryParams: OIDC_AUDIENCE ? { audience: OIDC_AUDIENCE } : undefined,
 });
