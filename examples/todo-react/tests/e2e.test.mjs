@@ -118,18 +118,19 @@ test("Resource-tree PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
     AMBITDB_IMAGE
   );
 
+  // Wait on TCP (-h 127.0.0.1) so we don't race docker-entrypoint.sh's temporary Unix-socket initdb shutdown
   await waitFor(() => {
-    docker("exec", DB_CTR, "psql", "-U", "postgres", "-d", "ambit_todos", "-c", "SELECT 1 FROM public.org_directory LIMIT 1");
+    docker("exec", "-e", "PGPASSWORD=pgrst-e2e-admin", DB_CTR, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "ambit_todos", "-c", "SELECT 1 FROM public.org_directory LIMIT 1");
     return true;
   }, "AmbitDB schema + seed");
 
   // Re-apply schema.sql and local/seed.sql to prove 100% idempotency
-  docker("exec", DB_CTR, "psql", "-U", "postgres", "-d", "ambit_todos", "-v", "ON_ERROR_STOP=1", "-f", "/docker-entrypoint-initdb.d/020-schema.sql");
-  docker("exec", DB_CTR, "psql", "-U", "postgres", "-d", "ambit_todos", "-v", "ON_ERROR_STOP=1", "-f", "/docker-entrypoint-initdb.d/030-seed.sql");
+  docker("exec", "-e", "PGPASSWORD=pgrst-e2e-admin", DB_CTR, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "ambit_todos", "-v", "ON_ERROR_STOP=1", "-f", "/docker-entrypoint-initdb.d/020-schema.sql");
+  docker("exec", "-e", "PGPASSWORD=pgrst-e2e-admin", DB_CTR, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "ambit_todos", "-v", "ON_ERROR_STOP=1", "-f", "/docker-entrypoint-initdb.d/030-seed.sql");
 
   // Assert zero tenant_id / org_id columns exist anywhere in public
   const badCols = docker(
-    "exec", DB_CTR, "psql", "-U", "postgres", "-d", "ambit_todos", "-tAc",
+    "exec", "-e", "PGPASSWORD=pgrst-e2e-admin", DB_CTR, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "ambit_todos", "-tAc",
     "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND column_name IN ('tenant_id', 'org_id')"
   );
   assert.equal(badCols, "0", "Schema must not contain tenant_id or org_id columns");
