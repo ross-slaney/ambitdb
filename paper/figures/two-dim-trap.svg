@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="332" viewBox="0 0 1000 332" font-family="Helvetica, Arial, sans-serif">
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#374151"/></marker><marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#1d4ed8"/></marker><marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#b91c1c"/></marker><marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#15803d"/></marker></defs>
+<rect width="1000" height="332" fill="#ffffff"/>
+<text x="20.0" y="28.0" font-size="15" fill="#111827" text-anchor="start" font-weight="bold" font-style="normal">(a)</text>
+<text x="50.0" y="28.0" font-size="14" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">Why sorting first fails (Plain RLS): 100 authorized rows at the high-price end of 1,000,000 rows</text>
+<text x="80.0" y="63.0" font-size="13" fill="#6b7280" text-anchor="end" font-weight="normal" font-style="normal">$0</text>
+<text x="916.0" y="63.0" font-size="13" fill="#6b7280" text-anchor="start" font-weight="normal" font-style="normal">max price</text>
+<rect x="88.0" y="42.0" width="806.6" height="30.0" rx="0" fill="#d1d5db" stroke="none" stroke-width="0"/>
+<rect x="891.6" y="45.0" width="9.0" height="24.0" rx="0" fill="#b91c1c" stroke="none" stroke-width="0"/>
+<rect x="88.0" y="42.0" width="820.0" height="30.0" rx="0" fill="none" stroke="#374151" stroke-width="1.2"/>
+<path d="M88,78 L88,84 L894.6,84 L894.6,78" fill="none" stroke="#111827" stroke-width="1.2"/>
+<text x="491.3" y="101.0" font-size="13" fill="#111827" text-anchor="middle" font-weight="normal" font-style="normal">983,659 unauthorized rows checked &amp; rejected (4,925,935 buffers; 20.5 s)</text>
+<text x="20.0" y="132.0" font-size="15" fill="#111827" text-anchor="start" font-weight="bold" font-style="normal">(b)</text>
+<text x="50.0" y="132.0" font-size="14" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">Why a GiST Euler bounding box [min_tin, max_tin] alone fails on a mid-tree far-end store (store:5000)</text>
+<text x="88.0" y="160.0" font-size="12" fill="#6b7280" text-anchor="start" font-weight="normal" font-style="normal">Euler tree coordinate (tin):  1 (store:1)</text>
+<text x="498.0" y="160.0" font-size="12" fill="#b91c1c" text-anchor="middle" font-weight="bold" font-style="normal">500,000 (store:5000)</text>
+<text x="908.0" y="160.0" font-size="12" fill="#1d4ed8" text-anchor="end" font-weight="bold" font-style="normal">1,000,000 (chain:50 tail)</text>
+<line x1="88.0" y1="170.0" x2="908.0" y2="170.0" stroke="#374151" stroke-width="1.4"/>
+<line x1="498.0" y1="166.0" x2="498.0" y2="278.0" stroke="#b91c1c" stroke-width="2.0" stroke-dasharray="4 3"/>
+<rect x="875.2" y="166.0" width="32.8" height="134.0" rx="0" fill="#dbeafe" stroke="#1d4ed8" stroke-width="1.0" stroke-dasharray="3 3"/>
+<rect x="96.2" y="182.0" width="762.6" height="22.0" rx="3" fill="#fef3c7" stroke="#b45309" stroke-width="1.1"/>
+<text x="104.2" y="197.0" font-size="12" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">Cheap page 1 ($0-$12): [min_tin, max_tin] overlaps store:5000 (Euler fails!)</text>
+<text x="850.8" y="197.0" font-size="12" fill="#15803d" text-anchor="end" font-weight="bold" font-style="normal">Bloom: NO store:5000 -> PRUNED</text>
+<rect x="104.4" y="214.0" width="746.2" height="22.0" rx="3" fill="#fef3c7" stroke="#b45309" stroke-width="1.1"/>
+<text x="112.4" y="229.0" font-size="12" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">Cheap page 2 ($12-$25): [min_tin, max_tin] overlaps store:5000 (Euler fails!)</text>
+<text x="842.6" y="229.0" font-size="12" fill="#15803d" text-anchor="end" font-weight="bold" font-style="normal">Bloom: NO store:5000 -> PRUNED</text>
+<rect x="96.2" y="246.0" width="770.8" height="22.0" rx="3" fill="#fef3c7" stroke="#b45309" stroke-width="1.1"/>
+<text x="104.2" y="261.0" font-size="12" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">Cheap page 3 ($25-$38): [min_tin, max_tin] overlaps store:5000 (Euler fails!)</text>
+<text x="859.0" y="261.0" font-size="12" fill="#15803d" text-anchor="end" font-weight="bold" font-style="normal">Bloom: NO store:5000 -> PRUNED</text>
+<rect x="88.0" y="290.0" width="16.0" height="12.0" rx="0" fill="#dbeafe" stroke="#1d4ed8" stroke-width="1.0"/>
+<text x="110.0" y="301.0" font-size="12.5" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">Tail grant (chain:50): outside cheap [min_tin, max_tin] (pruned by Euler alone: 109 buffers)</text>
+<line x1="88.0" y1="316.0" x2="104.0" y2="316.0" stroke="#b91c1c" stroke-width="2.2" stroke-dasharray="4 3"/>
+<text x="110.0" y="320.0" font-size="12.5" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">Mid-tree grant (store:5000): inside every cheap [min_tin, max_tin] (requires Ancestor Bloom: 12,117 -> 498 buffers)</text>
+</svg>

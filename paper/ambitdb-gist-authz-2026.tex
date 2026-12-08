@@ -1,0 +1,958 @@
+\documentclass[conference]{IEEEtran}
+
+% ---- Packages ----
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+\fi
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{algorithm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{calc}
+\usepackage{adjustbox}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{listings}
+\usepackage[varqu]{zi4}
+\usepackage{xcolor}
+\usepackage{textcomp}
+\usepackage{balance}
+\usepackage{url}
+\usepackage{cite}
+\usepackage{hyperref}
+\hypersetup{hidelinks}
+
+% pandoc helpers
+\providecommand{\tightlist}{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+
+% ---- Float placement ----
+\setcounter{topnumber}{3}
+\setcounter{dbltopnumber}{3}
+\setcounter{totalnumber}{6}
+\renewcommand{\topfraction}{0.95}
+\renewcommand{\dbltopfraction}{0.95}
+\renewcommand{\textfraction}{0.05}
+\renewcommand{\floatpagefraction}{0.8}
+\renewcommand{\dblfloatpagefraction}{0.8}
+\makeatletter
+\setlength{\@fptop}{0pt}
+\setlength{\@fpsep}{14pt}
+\setlength{\@fpbot}{0pt plus 1fil}
+\setlength{\@dblfptop}{0pt}
+\setlength{\@dblfpsep}{14pt}
+\setlength{\@dblfpbot}{0pt plus 1fil}
+\makeatother
+
+% ---- Pseudocode and code listing style ----
+\lstdefinestyle{pseudo}{
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\bfseries,
+  showstringspaces=false,
+  breaklines=true,
+  breakatwhitespace=true,
+  frame=single,
+  framesep=2pt,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=6pt,
+  belowskip=4pt,
+  columns=fullflexible,
+  morekeywords={ALGORITHM,FUNCTION,LOOP,WHILE,EXIT,RETURN,FOR,EACH,IN,IF,ELSE,THEN,AND,OR,NOT,CONTINUE,TRUE,FALSE}
+}
+
+\raggedbottom
+
+\begin{document}
+\title{Subtree-Aware GiST Indexing and In-Engine Enforcement for Hierarchical Role-Based Access Control in PostgreSQL}
+\author{\IEEEauthorblockN{Ross Slaney}}
+\maketitle
+
+\begin{abstract}
+In hierarchical role-based access control (RBAC), permissions assigned at a resource in a tree apply to every active resource beneath it, so a regional manager may view every product in a region's stores while a store manager may view only one store. Earlier work enforced this model inside a relational database as an inline SQL predicate (SHRBAC) and accelerated sorted pagination with ancestor-partitioned index projections, which copy every row once under each active ancestor in sort order. Projections bound single-scope page reads independently of table size, but they leave three open problems: they multiply storage and write work by the hierarchy depth \(D\) for every indexed sort order (706 MB per index at 1,000,000 products and depth 6), they degrade linearly as \(O(k \cdot P)\) when a caller holds \(k\) separate grants (390.2 ms for 10,000 single-product grants), and they rely on an application-level object-relational mapper rather than a mandatory database security boundary. This paper introduces AmbitDB (\texttt{pg\_ambit}), a PostgreSQL C extension that solves all three problems with one physical index entry per row. AmbitDB encodes the resource hierarchy with sparse 64-bit Euler tour intervals so that effective authorization---combining positive grants, role scope ceilings, and deactivated subtrees---reduces to exact sorted interval algebra. It then stores a single subtree-aware Generalized Search Tree (GiST) index per sort ordering whose internal nodes partition rows strictly by sort key while carrying both an Euler bounding box and a 4,096-bit ancestor-only Bloom filter. During best-first kNN traversal, PostgreSQL visits subtrees in exact sort order and prunes unauthorized subtrees in \(O(1)\) without touching their leaves or heap pages. Omitting each leaf row's own high-cardinality identifier from internal Bloom filters prevents Level-2 filter saturation while preserving zero false negatives by mapping leaf-level grants to parent probes. Every query executes under mandatory \texttt{FORCE\ ROW\ LEVEL\ SECURITY} and a tamper-proof C-memory delegate principal cleared on every transaction boundary. Across a five-dataset multi-axis benchmark spanning table sizes \(N \in \{10\text{k}, 100\text{k}, 1\text{M}\}\), depths \(D \in \{3, 6, 12\}\), grant fan-outs \(k \in [1, 10{,}000]\), and page sizes \(P \in \{20, 200\}\), AmbitDB serves 1,000,000-product sorted pages in 0.38--0.91 ms (up to 52,636x faster than plain PostgreSQL RLS and 15--37x faster than projections), serves \(k=10{,}000\) single-product grants in 1.72 ms (226x faster than projections), uses 124.5 MB per index (5.67x smaller than a projection), and sustains 1,697 concurrent inserts/s under per-parent advisory locking. Controlled ablation confirms that Euler bounding boxes alone fail on adversarial mid-tree far-end stores (62.74 ms, 12,117 buffers), whereas adding ancestor-only Bloom filters cuts buffers by 24x and latency by 84x to 0.75 ms.
+\end{abstract}
+
+\section{Introduction}\label{sec-1}
+
+Every multi-tenant or enterprise application eventually faces the same everyday question: \emph{given the person or autonomous agent making this request, show the first 20 rows they are allowed to see, sorted by price, date, or priority.} When an application's data lives in a hierarchy---products inside stores, stores inside regions, regions inside chains, chains inside divisions---authority attaches to nodes of that tree. A regional manager assigned the \emph{Manager} role at region R1 inherits access to every store and product beneath R1; a store manager assigned the same role at store S2 inherits access only to S2; and if store S2 closes and is deactivated, inheritance stops at S2 so even the regional manager no longer reaches S2's products.
+
+This scoped hierarchical RBAC model is widely deployed in cloud platforms such as Azure RBAC \cite{ref1}, \cite{ref2} and in relationship-based authorization services such as Google Zanzibar \cite{ref3}, OpenFGA \cite{ref4}, and SpiceDB \cite{ref5}. Two earlier papers developed database-native enforcement for this model inside an application's own relational database. The first paper introduced SHRBAC \cite{ref6}, which stores the resource tree, roles, and grants alongside application tables and enforces authorization via an inline SQL predicate that walks up the ancestor chain. That paper proved soundness and completeness and showed that checking a single row is fast---under 1.5 ms on a 1.5-million-resource hierarchy.
+
+Listing sorted pages of authorized rows, however, exposes a fundamental collision that we call the \textbf{two-dimension trap}. A paginated list depends on two independent dimensions: \emph{who is allowed to see a row} (determined by where the row sits in the resource tree) and \emph{where the row belongs on screen} (determined by the sort column, such as price). Standard B-tree indexes order a table along one dimension at a time. If the database scans the price index in order and checks each row's permission (as plain PostgreSQL Row-Level Security and basic SHRBAC do), a store manager whose 100 products are interleaved among 1,000,000 products must inspect roughly 185,000 rows to assemble a single page of 20. Worse, if a manager's products happen to be expensive---sitting at the far end of the price order---the database scans and discards more than 980,000 unauthorized rows (over 20 seconds on PostgreSQL 17) before returning the first page. Conversely, if the database first collects all rows beneath the caller's authorized subtrees and sorts them afterwards, a chain or division manager with 20,000 to 200,000 authorized rows must materialize and sort all of them just to display the first 20.
+
+Our second paper \cite{ref7} broke this scan-versus-sort impasse using \emph{ancestor-partitioned index projections}. For every indexed sort order, a projection stores a physical copy of each row under every active ancestor of its resource, sorted by the index key within each ancestor. A single-scope caller then seeks directly into their granted ancestor's sorted range and reads 20 entries, cutting a store manager's page on PostgreSQL from 8,420 ms to 22.6 ms and a far-end chain manager's page from 44,208 ms to 16.4 ms.
+
+Ancestor-partitioned projections prove that table-size-independent sorted pagination is achievable inside SQL, but their design leaves three practical and architectural limitations unresolved:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Depth-multiplied storage and write amplification.} Storing one copy of every row under each of its \(D+1\) ancestors multiplies index storage and write work by \(O(D)\) per sort order. At 1,000,000 products and depth \(D=6\), the \texttt{(Price,\ Id)} projection alone occupies 706 MB (nearly 12x a plain B-tree), three projected orderings consume 2,122 MB, and every single product insert writes 18 projection rows \cite{ref7}.
+\item
+  \textbf{Linear slowdown with grant fan-out (\(O(k \cdot P)\)).} Because a projection partitions entries by ancestor, a caller who holds \(k\) separate minimal scopes must execute \(k\) separate range seeks and merge up to \(k \cdot P\) entries. When an auditor, partner, or autonomous agent holds 10,000 direct grants on individual products, projection latency jumps to 390.2 ms---more than five times slower than simply scanning the table in sort order \cite{ref7}.
+\item
+  \textbf{Application-layer trust boundary.} Implementing projections inside an ORM library \cite{ref8} leaves raw SQL connections, PostgREST endpoints, analytics clients, and autonomous AI agents outside the maintenance and security boundary: bypassing the ORM can both stale the projections and sidestep authorization checks altogether.
+\end{enumerate}
+
+This paper resolves all three limitations inside PostgreSQL itself. Rather than duplicating rows once per ancestor in external shadow tables, \textbf{AmbitDB} (\texttt{pg\_ambit}) stores \textbf{one physical index entry per row} inside a custom \textbf{Generalized Search Tree (GiST)} index \cite{ref9}. The key insight is simple enough to teach in an undergraduate data structures course: we organize the GiST tree \emph{strictly by sort order}---just like a B-tree---so every internal node covers a contiguous range of prices, and we annotate each internal node with two compact summaries of \emph{which subtrees appear anywhere below it}: an Euler interval bounding box \texttt{{[}min\_tin,\ max\_tin{]}} and a 4,096-bit \textbf{ancestor-only Bloom filter}. When a user requests a sorted page, PostgreSQL runs a best-first priority-queue search (\texttt{kNN-GiST}) ordered by price. Before descending into any internal subtree, PostgreSQL checks those two summaries in constant time; if none of the caller's authorized subtrees appear inside that price bucket, \textbf{the entire subtree is discarded without reading a single child page or table row}.
+
+Building a working prototype of this idea revealed a subtle trap that makes a naive Bloom-annotated GiST fail at scale, along with three systems-level bottlenecks that only surface under multi-axis testing. First, inserting every leaf row's own identifier into internal Bloom filters saturates Level-2 internal nodes past 85\% bit density at 1,000,000 rows, disabling pruning precisely where mid-tree stores need it most; switching to \emph{ancestor-only} internal Bloom filters cuts Level-2 load nearly in half and restores pruning while preserving zero false negatives. Second, PostgreSQL's generic containment selectivity (\texttt{0.001}) tricked the query planner into abandoning streaming GiST kNN for a \texttt{Bitmap\ Index\ Scan\ +\ Sort} on small tables and large page sizes---a 368x performance cliff fixed by a custom selectivity estimator and bottom-up \texttt{sortsupport} bulk loading. Third, naive global locking and exponential interval splitting collapsed concurrent write throughput across independent stores---fixed with per-parent advisory locks, width-2 leaf interval allocation, and set-based subtree refreshes.
+
+This paper makes four contributions:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Subtree-aware GiST indexing with ancestor-only Bloom filters (Section~\ref{sec-3}).} We combine sparse 64-bit Euler interval algebra \((\mathrm{Grants} \cap \mathrm{Scope}) \setminus \mathrm{Deactivated}\) with a sort-partitioned GiST kNN index whose internal nodes carry both \texttt{{[}min\_tin,\ max\_tin{]}} and an ancestor-only 4,096-bit Bloom filter, storing one physical entry per row instead of \(D+1\) copies. We explain both the intuition and the exact zero-false-negative probe mapping for direct leaf grants.
+\item
+  \textbf{Correctness proofs and multi-axis complexity bounds (Section~\ref{sec-4}).} We prove that ancestor-only Bloom pruning has zero false negatives (Theorem 1), that mandatory \texttt{FORCE\ ROW\ LEVEL\ SECURITY} guarantees exact authorized pagination (Theorem 2), and we establish Big-O scaling across table size \(N\), depth \(D\), selectivity \(\sigma\), position, grant fan-out \(k\), and page size \(P\) (Theorem 3).
+\item
+  \textbf{Mandatory in-engine enforcement and four systems optimizations (Section~\ref{sec-5}).} We present the C architecture of \texttt{pg\_ambit}---including tamper-proof C-memory delegate principals, transaction/savepoint callbacks, \texttt{ProcessUtility} and \texttt{Executor} hooks, \texttt{sortsupport} sorted bulk builds, custom selectivity estimation, and per-parent concurrent write locking---all sharing one ACID MVCC snapshot.
+\item
+  \textbf{Reproducible multi-axis evaluation and controlled ablation (Section~\ref{sec-6}).} On five deterministic datasets up to 1,000,000 products and depth 12, we measure every axis (\(N, D, \sigma/\text{position}, k, P\), writes, moves, and 8-worker concurrency), track the incremental gain of each optimization stage, and run a controlled pruning ablation proving why \emph{both} Euler bounds and ancestor-only Bloom filters are essential.
+\end{itemize}
+
+Section~\ref{sec-2} introduces the running example and Euler interval algebra. Section~\ref{sec-7} situates AmbitDB against SHRBAC, projections, multi-tenant vector indexing (Curator), external authorization services, and RLS. Section~\ref{sec-8} discusses limitations and future work, and Section~\ref{sec-9} concludes.
+
+\section{Background and Running Example}\label{sec-2}
+
+To keep every data structure concrete before introducing formal notation, we carry forward the exact retail example from \cite{ref7} and extend it with a deactivated store so every edge case of hierarchical authorization is visible on one diagram.
+
+\subsection{The Retail Hierarchy and Grants}\label{sec-2-1}
+
+Fig.~\ref{fig:1}(a) shows a six-level retail hierarchy: \texttt{root} contains division \texttt{D1}, which contains chain \texttt{C1}, which contains regions \texttt{R1} and \texttt{R2}. Region \texttt{R1} holds stores \texttt{S1} and \texttt{S2}; region \texttt{R2} holds store \texttt{S3}. Six products sit beneath those stores: \texttt{p1} (price 3) and \texttt{p2} (price 9) in \texttt{S1}; \texttt{p3} (price 5) and \texttt{p4} (price 7) in \texttt{S2}; and \texttt{p5} (price 1) and \texttt{p6} (price 2) in \texttt{S3}. In our 1,000,000-product benchmark (Section~\ref{sec-6}), every product is itself a leaf resource node beneath its store, matching the full six-level hierarchy (\texttt{root\ -\textgreater{}\ division\ -\textgreater{}\ chain\ -\textgreater{}\ region\ -\textgreater{}\ store\ -\textgreater{}\ product}).
+
+Three principals illustrate typical enterprise access patterns (Table~\ref{tab:1}):
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Maria} holds the \emph{Manager} role (carrying \emph{view products} and \emph{change prices}) at region \texttt{R1}. When all stores are active, she inherits access to \texttt{S1} and \texttt{S2} (\texttt{p1}--\texttt{p4}). When store \texttt{S2} is closed and marked inactive, inheritance stops at \texttt{S2}, so Maria can see only \texttt{S1} (\texttt{p1,\ p2}).
+\item
+  \textbf{Lee} holds \emph{Viewer} at \texttt{R1} and \emph{Manager} at \texttt{S2}. For \emph{view products}, Lee's grant at \texttt{R1} already covers \texttt{S2}; for \emph{change prices}, only \texttt{S2} qualifies.
+\item
+  \textbf{Sam} is an auditor holding \emph{Viewer} at two stores in separate regions, \texttt{S2} and \texttt{S3}, and holding no write permissions.
+\end{itemize}
+
+\begin{table}[!tp]
+\centering
+\caption{Running example principals, grants, and effective Euler intervals when store S2 {[}200, 350{]} is active vs.~closed.}
+\label{tab:1}
+\scriptsize
+\begin{adjustbox}{max width=\columnwidth}
+\begin{tabular}{@{}llll@{}}
+\toprule\noalign{}
+Principal & Grants & All active & S2 closed \\
+\midrule\noalign{}
+Maria & Manager at R1 & {[}30, 400{]} (p1--p4) & {[}30, 199{]}, {[}351, 400{]} (p1, p2) \\
+Lee & Viewer R1; Mgr S2 & {[}30, 400{]} (p1--p4) & {[}30, 199{]}, {[}351, 400{]} (p1, p2) \\
+Sam & Viewer S2, S3 & {[}200, 350{]}, {[}420, 600{]} & {[}420, 600{]} (p5, p6) \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table}
+
+In addition to users and groups, AmbitDB supports \emph{role-level scope ceilings} for database connections and autonomous agents: a PostgreSQL database role registered in \texttt{ambit.db\_roles} can be pinned to an \texttt{allowed\_scope} resource (such as a single store or region), capping every query on that connection to the intersection of the user's grants and the role's scope ceiling even if the underlying user holds broader grants.
+
+\subsection{Euler Tour Intervals: Turning a Tree into Number Lines}\label{sec-2-2}
+
+Checking whether product \texttt{p1} lies beneath region \texttt{R1} by walking parent pointers requires up to \(D\) database lookups per row. An old and elegant idea from graph theory---the \textbf{Euler tour} (or depth-first entry/exit numbering \cite{ref10}, \cite{ref11})---replaces tree walking with a single numeric range comparison.
+
+Imagine walking around the outside of the tree in Fig.~\ref{fig:1}(a), keeping a running counter. When we first enter a node \(x\), we record its entry time \(\mathrm{tin}(x)\); after visiting every descendant of \(x\) and leaving \(x\), we record its exit time \(\mathrm{tout}(x)\). Because every descendant is entered after \(x\) and exited before \(x\), one elementary invariant holds for every pair of nodes \(x\) and \(r\):
+
+\[r \text{ is in the subtree of } x \iff \mathrm{tin}(x) \le \mathrm{tin}(r) \le \mathrm{tout}(x).\]
+
+Rather than numbering consecutively (\(1, 2, 3, \ldots\))---which would force renumbering the entire tree on every insert---AmbitDB allocates coordinates across a sparse 62-bit integer space \([1, 2^{62}]\) (over \(4.6 \times 10^{18}\) positions). Each new subtree receives a wide gap so ordinary inserts allocate an interval inside their parent's free tail in \(O(1)\) without moving existing siblings.
+
+Now watch what happens when we express hierarchical RBAC with intervals. Let \(G^+(p, \mathit{perm}, t)\) be the union of intervals \([\mathrm{tin}(x), \mathrm{tout}(x)]\) for every resource \(x\) where caller \(p\) (or an active group of \(p\)) holds an active grant carrying \(\mathit{perm}\) at time \(t\). Let \(I_{\mathrm{scope}}\) be the role's scope-ceiling interval (or \([1, 2^{62}]\) if unscoped), and let \(\mathcal{D}\) be the set of currently deactivated resources. Then the caller's exact effective authorization set is a pure \textbf{interval algebra expression}:
+
+\[\begin{aligned}
+\mathcal{A}(p, \mathit{perm}, t) = {} & \Bigl(\bigcup_{x \in G^+} [\mathrm{tin}(x), \mathrm{tout}(x)] \cap I_{\mathrm{scope}}\Bigr) \\
+& \setminus \bigcup_{d \in \mathcal{D}} [\mathrm{tin}(d), \mathrm{tout}(d)].
+\end{aligned}\]
+
+Fig.~\ref{fig:1}(b) illustrates this subtraction on Maria's grant at \texttt{R1\ {[}30,\ 400{]}} when store \texttt{S2\ {[}200,\ 350{]}} is closed. Subtracting \texttt{{[}200,\ 350{]}} from \texttt{{[}30,\ 400{]}} splits it cleanly into two sorted, disjoint closed intervals: \texttt{{[}30,\ 199{]}} and \texttt{{[}351,\ 400{]}}. Checking \emph{any} product row \(r\) now requires zero tree walks and zero joins: we simply binary-search \(\mathrm{tin}(r)\) inside the sorted array \(\mathcal{A}\) in \(O(\log |\mathcal{A}|)\) CPU nanoseconds! Equally important, deactivating \texttt{S2} or revoking a grant takes \(O(1)\) time and touches \textbf{zero product rows}---unlike ancestor-partitioned projections, which must delete and later re-insert every product entry beneath a deactivated subtree \cite{ref7}.
+
+\begin{figure*}[!tp]
+\centering
+\includegraphics[width=\textwidth]{figures/euler-intervals.pdf}
+\caption{The running example encoded with Euler tour intervals. (a) Every resource carries an entry/exit interval {[}tin, tout{]}; store S2 {[}200, 350{]} is deactivated. (b) Maria's effective access set A is computed by subtracting deactivated intervals from her active grant union, yielding sorted disjoint intervals checked in O(log \textbar A\textbar) time without walking the tree.}
+\label{fig:1}
+\end{figure*}
+
+
+\subsection{Why Euler Intervals Alone Are Not Enough: The Mid-Tree Far-End Trap}\label{sec-2-3}
+
+If checking one row takes nanoseconds via binary search over \(\mathcal{A}\), why not stop there? Because fast row checking does not fix the \textbf{two-dimension trap} during sorted pagination. Fig.~\ref{fig:2}(a) shows what happens on our 1,000,000-product table when a manager of \texttt{store:5000} (whose 100 products happen to carry premium prices at the upper end of the price range) executes \texttt{SELECT\ ...\ ORDER\ BY\ price,\ id\ LIMIT\ 20} under plain PostgreSQL RLS. Even with an \(O(\log |\mathcal{A}|)\) check, the B-tree on \texttt{(price,\ id)} forces PostgreSQL to read, fetch, and discard \textbf{983,659 unauthorized products} (4,925,935 buffer hits, 20.5 seconds) before reaching the store's first product.
+
+A natural first attempt at a custom spatial/GiST index is to index each row by its two coordinates---\texttt{(price,\ tin)}---so that every internal page summarizes its children with a 2D bounding box: \texttt{{[}min\_price,\ max\_price{]}} and \texttt{{[}min\_tin,\ max\_tin{]}}. Now pause and test this idea against two different ``far-end'' callers on the 1,000,000-product table (Fig.~\ref{fig:2}(b)):
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Case 1: High-tin tail grant (\texttt{chain:50}).} Chain 50 is the last chain in depth-first order, so its \texttt{tin} coordinates sit near the very top of the number line (\texttt{tin} in the top 2\%). If chain 50's products are all expensive, then every cheap GiST internal page contains products only from chains \texttt{1..49}, whose \texttt{max\_tin} stops \emph{below} \texttt{chain:50}'s \texttt{min\_tin}. The Euler bounding box \texttt{{[}min\_tin,\ max\_tin{]}} therefore misses \texttt{chain:50}, and the index prunes every cheap page cleanly.
+\item
+  \textbf{Case 2: Mid-tree far-end store (\texttt{store:5000}).} Store 5,000 sits dead center in the Euler number line (\texttt{tin} near 50\%). Suppose its 100 products are expensive, while the remaining 9,999 stores (\texttt{store:1..4999} and \texttt{store:5001..10000}) have uniform prices. Then \textbf{every single cheap GiST page} holds a random mix of products from low-numbered stores (small \texttt{tin}) and high-numbered stores (large \texttt{tin}). Its bounding box \texttt{{[}min\_tin,\ max\_tin{]}} therefore stretches from \textasciitilde{}\texttt{store:1} all the way to \textasciitilde{}\texttt{store:10000}---\textbf{swallowing \texttt{store:5000} on every single cheap page!}
+\end{itemize}
+
+As our controlled ablation in Section~\ref{sec-6-4} confirms, an Euler-bounding-box-only GiST fails completely on \texttt{store:5000}, scanning 12,117 index buffers in 62.74 ms---virtually identical to having no authorization pruning at all (12,142 buffers, 63.93 ms). To skip those cheap pages in \(O(1)\), each internal page needs to answer a \emph{set-membership} question rather than just a \emph{min/max range} question: \textbf{``Does any product inside this price bucket descend from \texttt{store:5000}?''} Answering that question compactly and with zero false negatives is the exact role of the \textbf{ancestor-only Bloom filter} introduced in Section~\ref{sec-3}.
+
+\begin{figure*}[!tp]
+\centering
+\includegraphics[width=\textwidth]{figures/two-dim-trap.pdf}
+\caption{Two traps in hierarchical sorted pagination on 1,000,000 products. (a) Plain RLS scans the price B-tree and discards 983,659 rows (20.5 s) before reaching a mid-tree far-end store. (b) In a sort-ordered GiST, cheap pages mix low-tin and high-tin stores, so their Euler bounding box {[}min\_tin, max\_tin{]} overlaps store:5000 on every cheap page; only an ancestor Bloom filter prunes them.}
+\label{fig:2}
+\end{figure*}
+
+
+\subsection{Formal Definitions and Notation}\label{sec-2-4}
+
+We formalize the problem using the notation of \cite{ref6} and \cite{ref7}. Resources form a rooted tree of depth at most \(D\). For any resource \(r\), \(\mathrm{anc}(r) = (r, \mathrm{parent}(r), \ldots, \mathrm{root})\) denotes its full ancestor chain (with \(|\mathrm{anc}(r)| \le D\)), and \(\mathrm{anc}^{+}(r)\) is the longest active prefix of \(\mathrm{anc}(r)\) (empty if \(r\) itself is inactive). Each principal \(p\) resolves to \(\mathrm{resolve}(p)\) containing \(p\) and its active group memberships (\(M = |\mathrm{resolve}(p)|\)). A grant \((p', \mathit{role}, x, t_1, t_2)\) is active at time \(t\) if \(t \in [t_1, t_2]\).
+
+\textbf{Definition 1 (Scoped Access Decision).} For principal \(p\), database role scope ceiling \(x_{\mathrm{scope}}\) (defaulting to \(\mathrm{root}\)), permission \(\mathit{perm}\), resource \(r\), and time \(t\), \(\mathrm{allowed}(p, x_{\mathrm{scope}}, \mathit{perm}, r, t)\) holds if and only if: (i) \(x_{\mathrm{scope}} \in \mathrm{anc}^{+}(r)\), (ii) there exist \(p' \in \mathrm{resolve}(p)\), \(x \in \mathrm{anc}^{+}(r)\), and an active grant \((p', \mathit{role}, x, t_1, t_2)\) with \(\mathit{perm} \in \mathrm{perms}(\mathit{role})\), and (iii) if \(\mathit{perm}\) is restricted to a resource type, \(r\) has that type.
+
+Let \(T\) be a protected application table of \(N\) rows where each row \(r \in T\) belongs to resource \(\mathrm{res}(r)\) and carries a numeric sort value \(s(r) \in \mathbb{R}\) (stored as IEEE-754 \texttt{float8}) and a unique 64-bit tie-breaker \(\kappa(r) \in \mathbb{Z}_{64}\) (such as primary key \texttt{id}). The pair \(K(r) = (s(r), \kappa(r))\) defines a strict total order over \(T\) (ascending or descending).
+
+\textbf{Definition 2 (Authorized Sorted Page).} Given a table \(T\), optional SQL predicate \(\varphi\), ordering direction \(d \in \{\mathrm{ASC}, \mathrm{DESC}\}\), cursor \(u = (s_u, \kappa_u)\) (or \(\varnothing\) for page 1), page size \(P\), caller \(p\), role scope \(x_{\mathrm{scope}}\), permission \(\mathit{perm}\), and snapshot time \(t\), the authorized page is the first \(P\) rows \(r \in T\) in direction \(d\) over \(K(r)\) such that \(K(r)\) strictly follows \(u\), \(\varphi(r)\) holds, and \(\mathrm{allowed}(p, x_{\mathrm{scope}}, \mathit{perm}, \mathrm{res}(r), t)\) holds.
+
+Throughout the paper, \(N\) is the table row count, \(D\) is hierarchy depth, \(V\) is the caller's authorized row count, \(\sigma = V/N\) is selectivity, \(G\) is the caller's active qualifying grant count, \(k\) is the number of minimal granted scopes (after ancestor deduplication), and \(P\) is page size.
+
+\section{Subtree-Aware GiST Indexing with Ancestor-Only Bloom Filters}\label{sec-3}
+
+\subsection{What a GiST Index Is (in Plain Terms)}\label{sec-3-1}
+
+Most engineers know B-trees: every internal node stores split keys separating sorted ranges of values, so the database walks straight down a balanced tree to the target range. PostgreSQL's \textbf{Generalized Search Tree (GiST)} \cite{ref9} generalizes a B-tree by separating \emph{storage mechanics} from \emph{search semantics}. PostgreSQL itself handles disk pages, write-ahead logging (WAL), crash recovery, MVCC visibility, and lock-coupled concurrent splits. A C extension only needs to supply six small callbacks:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \texttt{union}: given a page of child entries, build one summary key representing the whole page.
+\item
+  \texttt{penalty}: when inserting a new row, score how much each child's summary would expand so PostgreSQL picks the best branch.
+\item
+  \texttt{picksplit}: when a page overflows, partition its entries into left and right pages.
+\item
+  \texttt{sortsupport} (PostgreSQL \texttt{FUNCTION\ 11}): define a total sort order for bottom-up bulk index construction.
+\item
+  \texttt{consistent}: given an internal summary (or leaf) and a query, return \texttt{false} if \emph{no matching row can possibly exist} inside that subtree.
+\item
+  \texttt{distance}: for kNN queries (\texttt{ORDER\ BY\ key\ \textless{}-\textgreater{}\ query\ LIMIT\ P}), return a \textbf{lower bound} on the sort distance of every row inside a subtree so PostgreSQL's built-in min-heap priority queue can visit subtrees in best-first order.
+\end{enumerate}
+
+This six-function interface is the exact building block needed to resolve the two-dimension trap with \textbf{one physical index entry per row}.
+
+\subsection{Key Layout and Sort-Only Partitioning}\label{sec-3-2}
+
+For each indexed sort ordering on table \(T\), AmbitDB stores a single column \texttt{ambit\_key} of custom varlena type \texttt{ambit\_key}, maintained automatically by a row trigger and indexed with \texttt{CREATE\ INDEX\ ...\ USING\ gist\ (ambit\_key)}. Leaf and internal entries have distinct binary layouts:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Leaf entry (\texttt{AmbitKeyLeaf}, \(32 + 8 \cdot n_{\mathrm{anc}}\) bytes):} stores \texttt{(sort\_val,\ tie\_key,\ tin,\ n\_anc,\ anc\_tins{[}0..n\_anc-1{]})}, where \texttt{anc\_tins{[}0{]}\ =\ tin(res(r))}, \texttt{anc\_tins{[}1{]}\ =\ tin(parent(res(r)))}, \ldots, up to \texttt{tin(root)} (capped at \texttt{AMBIT\_MAX\_ANCESTORS\ =\ 16}, setting a flag \texttt{AMBIT\_KEY\_ANC\_TRUNCATED} if a path is deeper). For our 6-level retail hierarchy, a leaf key is exactly 80 bytes---storing the entire ancestor chain inline in \textbf{one} tuple instead of six duplicate rows across a separate projection table.
+\item
+  \textbf{Internal summary (\texttt{AmbitKeyInternal}, 568 bytes):} summarizes all leaves in its subtree with:
+
+  \begin{enumerate}
+  \def\labelenumi{\arabic{enumi}.}
+  \tightlist
+  \item
+    exact sort bounds \texttt{{[}(min\_sort,\ min\_tie),\ (max\_sort,\ max\_tie){]}},
+  \item
+    exact Euler coordinate bounds \texttt{{[}min\_tin,\ max\_tin{]}},
+  \item
+    a 4,096-bit (512-byte) Bloom filter \texttt{bloom{[}64{]}} using \(h=3\) independent 12-bit probes derived from one 64-bit SplitMix64 hash of each ancestor \texttt{tin}, and
+  \item
+    a 1-byte \texttt{bloom\_saturated} flag set to \texttt{1} whenever the filter exceeds 3,480 set bits (\textasciitilde85\% density) or any descendant had a truncated ancestor chain.
+  \end{enumerate}
+\end{itemize}
+
+Crucially, \texttt{penalty}, \texttt{picksplit}, and \texttt{sortsupport} organize the tree \textbf{strictly by \texttt{(sort\_val,\ tie\_key)}}, completely ignoring \texttt{tin} during tree partitioning. \texttt{sortsupport} sorts all leaf keys by \texttt{(sort\_val,\ tie\_key)} during \texttt{CREATE\ INDEX} to pack leaves bottom-up at \textasciitilde90\% page fill with zero sort-range overlap between sibling pages; dynamic inserts route by \texttt{sort\_val} expansion (\texttt{penalty}) and split overflowed pages at the median \texttt{(sort\_val,\ tie\_key)} (\texttt{picksplit}). Consequently, every GiST subtree represents a clean, contiguous slice of the sort order---and every internal node is simply an annotated summary of \emph{which hierarchy subtrees happen to have rows in that price slice}.
+
+\subsection{Best-First kNN Traversal with Three-Layer Pruning}\label{sec-3-3}
+
+To fetch a sorted, authorized page, an application writes ordinary SQL (with \texttt{FORCE\ RLS} also injecting the \texttt{@\textgreater{}} predicate transparently):
+
+\begin{lstlisting}[style=pseudo]
+SELECT id, name, price
+FROM bench.products
+WHERE ambit_key @> ambit.auth_query('product.view')
+ORDER BY ambit_key <-> ambit.auth_query('product.view'),
+         id ASC
+LIMIT 20;
+\end{lstlisting}
+
+The \texttt{STABLE} function \texttt{ambit.auth\_query(perm,\ ...)} runs \textbf{once per query}, resolving the caller's principals, evaluating the exact interval algebra \((\mathrm{Grants} \cap \mathrm{Scope}) \setminus \mathrm{Deactivated}\), and packing the sorted disjoint intervals \(\mathcal{A}\) together with the minimal scope probe array \(S_{\mathrm{probe}}\) and optional keyset cursor \texttt{(cursor\_val,\ cursor\_id)} into a single compact \texttt{AmbitQuery} datum.
+
+Algorithm~\ref{alg:1} shows how PostgreSQL's kNN-GiST executor drives our \texttt{consistent} and \texttt{distance} callbacks. PostgreSQL maintains a min-heap priority queue ordered by \texttt{distance}: for ascending queries, \texttt{distance} returns \texttt{min\_sort} on an internal node (an exact lower bound on all prices in that subtree) and \texttt{sort\_val} on a leaf; for descending queries, it returns \texttt{-max\_sort} and \texttt{-sort\_val}. When popping an internal node, \texttt{consistent} applies three \(O(1)\)--\(O(\log |\mathcal{A}|)\) filters in sequence:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Layer 1 (Cursor exclusion):} If a keyset cursor is present and the node's entire \texttt{{[}(min\_sort,\ min\_tie),\ (max\_sort,\ max\_tie){]}} range lies at or behind the cursor, return \texttt{false}.
+\item
+  \textbf{Layer 2 (Euler interval overlap):} If \texttt{{[}min\_tin,\ max\_tin{]}} falls outside \texttt{{[}min\_auth\_tin,\ max\_auth\_tin{]}}, or binary search finds no interval in \(\mathcal{A}\) overlapping \texttt{{[}min\_tin,\ max\_tin{]}}, return \texttt{false}.
+\item
+  \textbf{Layer 3 (Ancestor-Only Bloom probe):} If Bloom probing is active (\texttt{\textbar{}S\_probe\textbar{}\ \textless{}=\ 256}) and \texttt{!bloom\_saturated}, probe \texttt{bloom} for each \(s \in S_{\mathrm{probe}}\); if none hits, return \texttt{false}.
+\end{enumerate}
+
+Only internal nodes passing all three layers have their child page fetched from shared buffers. On leaves, \texttt{consistent} performs exact cursor comparison and exact binary search of \texttt{leaf.tin} in \(\mathcal{A}\), returning exact authorized rows directly in sort order until \texttt{LIMIT\ P} is satisfied.
+
+\begin{algorithm}[!t]
+\caption{Subtree-aware GiST best-first pagination callbacks in AmbitDB.}
+\label{alg:1}
+\begin{lstlisting}[style=pseudo]
+ALGORITHM SubtreeAwareGiSTPage(root, q, P)
+  // q = AmbitQuery(intervals A, probes S_probe, dir, cursor u)
+  PQ <- min-heap containing (distance(root, q), root)
+  out <- empty list
+  WHILE PQ not empty AND |out| < P:
+    (d, e) <- pop-min(PQ)
+    IF e is a leaf entry:
+      IF LeafConsistent(e, q): append e to out
+    ELSE:  // e is an internal node
+      IF NOT InternalConsistent(e, q): CONTINUE
+      FOR EACH child c IN ReadPage(e.child_ptr):
+        push(PQ, (Distance(c, q), c))
+  RETURN out
+
+FUNCTION InternalConsistent(in, q):
+  IF q.has_cursor AND AllKeysAtOrBefore(in, q.u, q.dir): RETURN FALSE
+  IF q.is_admin: RETURN TRUE
+  IF |q.A| == 0: RETURN FALSE
+  IF NOT IntervalOverlaps(in.min_tin, in.max_tin, q.A): RETURN FALSE
+  IF q.use_bloom AND NOT in.bloom_saturated:
+    FOR EACH s IN q.S_probe:
+      IF BloomTest(in.bloom, s): RETURN TRUE
+    RETURN FALSE
+  RETURN TRUE
+
+FUNCTION LeafConsistent(leaf, q):
+  IF q.has_cursor AND KeyAtOrBefore(leaf, q.u, q.dir): RETURN FALSE
+  IF q.is_admin: RETURN TRUE
+  RETURN BinarySearch(q.A, leaf.tin)
+
+FUNCTION Distance(entry, q):
+  IF entry is leaf:
+    RETURN -entry.sort_val IF q.desc ELSE entry.sort_val
+  RETURN -entry.max_sort IF q.desc ELSE entry.min_sort
+\end{lstlisting}
+\end{algorithm}
+
+Fig.~\ref{fig:3} traces Algorithm~\ref{alg:1} on Lee's first page (\texttt{view\ products}, scope \texttt{\{R1\}}, \texttt{P\ =\ 2}). Root entry \texttt{N1} holds the cheapest prices (\texttt{1} and \texttt{2}), so the priority queue pops \texttt{N1} first. Its Bloom filter holds \texttt{\{S3,\ R2,\ C1,\ D1,\ root\}}---missing \texttt{R1}---so \texttt{N1} is pruned immediately without reading its leaf page (\texttt{p5,\ p6}). Next, \texttt{N2} (\texttt{price\ {[}3,\ 5{]}}) hits \texttt{R1}, descends, and returns \texttt{p1} and \texttt{p3}. Because two rows have been yielded, execution halts without ever reading \texttt{N3}.
+
+\begin{figure*}[!tp]
+\centering
+\includegraphics[width=\textwidth]{figures/gist-bloom-trace.pdf}
+\caption{Best-first kNN traversal inside an AmbitDB GiST tree for Lee (view products, scope = \{R1\}, ORDER BY price ASC LIMIT 2). Internal entry N1 is popped first (lowest min\_sort) and pruned in O(1) without reading its leaf page; N2 matches R1 and yields p1 and p3; N3 is never popped.}
+\label{fig:3}
+\end{figure*}
+
+
+\subsection{The Ancestor-Only Bloom Filter (Why Dropping the Leaf's Own ID Doubles Pruning Depth)}\label{sec-3-4}
+
+Why did our initial GiST prototype (\texttt{00\_baseline} through \texttt{02\_writes\_concurrency}) still touch 1,014 buffers on the 1,000,000-product \texttt{Far-end\ mid-tree\ store} query, whereas our final design touches only 498 buffers? The answer comes from an instructive back-of-the-envelope Bloom filter calculation.
+
+With \texttt{sortsupport} bottom-up loading (\textasciitilde90\% fill factor), each 8 KB GiST leaf page holds roughly 85--90 sorted products (at 80 bytes per leaf key plus tuple header), and each 8 KB internal page holds 13--14 internal entries (at 568 bytes each). A \textbf{Level-1} internal entry therefore summarizes \textasciitilde85 leaves, while a \textbf{Level-2} internal entry (one level higher) summarizes \(13 \times 85 \approx 1{,}100\) products!
+
+Now count how many distinct keys get hashed into a Level-2 internal entry's 4,096-bit Bloom filter under two designs on our 1,000,000-product uniform-price retail tree (10,000 stores, 500 regions, 50 chains, 5 divisions, 1 root):
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Naive full-ancestry Bloom:} inserts every \texttt{anc\_tins{[}0..5{]}}, including \texttt{anc\_tins{[}0{]}} (the leaf product's own unique \texttt{tin}). Across 1,100 products, that inserts \textbf{1,100 unique product \texttt{tin}s} plus \textasciitilde1,040 distinct store \texttt{tin}s plus \textasciitilde450 regions plus \textasciitilde50 chains plus 6 upper nodes \(\approx 2{,}650\) distinct keys! For a Bloom filter of \(m = 4{,}096\) bits and \(h = 3\) hash functions \cite{ref12}, the expected fraction of bits set is: \[f(n) = 1 - \left(1 - \frac{1}{m}\right)^{h n} \approx 1 - e^{-h n / m}.\] At \(n = 2{,}650\), \(f(2650) \approx 1 - e^{-3 \cdot 2650 / 4096} = 85.6\%\), which exceeds our 85\% saturation threshold (\texttt{3,480\ /\ 4,096}). Nearly every Level-2 internal entry therefore flips \texttt{bloom\_saturated\ =\ 1} and cannot prune! PostgreSQL must descend into every Level-2 node and probe all 13 child Level-1 entries individually.
+\item
+  \textbf{Ancestor-Only Internal Bloom:} omits \texttt{leaf.anc\_tins{[}0{]}} whenever \texttt{leaf.n\_anc\ \textgreater{}\ 1}, hashing only strict ancestors (\texttt{anc\_tins{[}1..n\_anc-1{]}}). Instantly, the 1,100 unique leaf product \texttt{tin}s disappear from every internal Bloom filter! Level-2 key load drops to \(n \approx 1{,}550\), reducing expected fill to: \[f(1550) \approx 1 - e^{-3 \cdot 1550 / 4096} = 67.9\% < 85\%.\] Level-2 internal entries now stay \textbf{unsaturated}, pruning entire 1,100-row blocks one level higher in the GiST tree and cutting mid-tree far-end buffers in half (from 1,014 to 498)!
+\end{itemize}
+
+\textbf{How do we keep 0\% false negatives for direct leaf grants?} Suppose a caller holds a direct grant on a single product \texttt{p3} (not on store \texttt{S2}). Because \texttt{tin(p3)} was omitted from internal Bloom filters, probing \texttt{bloom} for \texttt{tin(p3)} would falsely miss! AmbitDB solves this cleanly when building \texttt{S\_probe} inside \texttt{ambit\_compute\_auth\_set()}:
+
+\begin{itemize}
+\tightlist
+\item
+  Every permission carries an optional \texttt{target\_type} (e.g., \texttt{product}). AmbitDB checks once per query whether \texttt{target\_type} is a \emph{strict leaf resource type} (no resource type lists it as an allowed parent).
+\item
+  For each qualifying grant at resource \(x\):
+
+  \begin{itemize}
+  \tightlist
+  \item
+    If \texttt{x.resource\_type} differs from \texttt{target\_type} (a container grant at store, region, chain, division, or root), \(x\) is guaranteed to appear at index \(k \ge 1\) in every descendant target row's \texttt{anc\_tins}, so we emit \texttt{tin(x)}.
+  \item
+    If \texttt{x.resource\_type\ ==\ target\_type} and \texttt{target\_type} is a strict leaf type (a direct grant on a product), every matching row is \(x\) itself, whose \texttt{anc\_tins{[}1{]}} is \texttt{parent\_tin(x)} (if \(x\) has a parent). We emit \texttt{parent\_tin(x)}---and deduplicate probes! Notice the bonus: 100 direct product grants inside one store collapse into \textbf{one} store probe.
+  \item
+    If the permission is untyped or self-referential (so a granted node \(x\) could match both itself and descendants), we emit \textbf{both} \texttt{tin(x)} and \texttt{parent\_tin(x)}.
+  \end{itemize}
+\item
+  Finally, if the deduplicated probe array exceeds \texttt{AMBIT\_MAX\_BLOOM\_SCOPES\ =\ 256} (as happens for \(k = 10{,}000\) direct grants spread across thousands of stores), \texttt{ambit.auth\_query()} clears \texttt{AMBIT\_QFLAG\_USE\_BLOOM}. Why is disabling Bloom at \(k > 256\) completely safe and fast? Because when a caller holds grants across more than 256 distinct containers, their selectivity \(\sigma\) is already high---for example, \(k = 500\) stores covers 5\% of the table and \(k = 10{,}000\) products covers 1\%---so streaming kNN hits 20 matching rows inside the very first few leaf pages in under 2 ms without paying any per-grant probe loop!
+\end{itemize}
+
+\section{Correctness and Complexity Analysis}\label{sec-4}
+
+\subsection{Zero False Negatives of Ancestor-Only Bloom Pruning}\label{sec-4-1}
+
+\textbf{Theorem 1 (Zero False Negatives).} \emph{Let \(r \in T\) be a row whose \texttt{AmbitKeyLeaf} resides in the GiST subtree rooted at internal entry \(u\), and suppose \(r\) satisfies Definition 1 for query \(q\) and follows cursor \(u_q\). Then \texttt{InternalConsistent(u,\ q)} returns \texttt{true}.}
+
+\emph{Proof.} We verify each pruning gate in Algorithm~\ref{alg:1}. First, because \(u\) summarizes the exact min/max of \texttt{(sort\_val,\ tie\_key)} over all leaves in its subtree and \(K(r)\) strictly follows cursor \(u_q\), at least one extreme of \(u\) strictly follows \(u_q\), so Layer 1 passes. Second, if \texttt{q.is\_admin}, \texttt{InternalConsistent} returns \texttt{true} immediately; otherwise, because \(r\) satisfies Definition 1, \(\mathrm{tin}(\mathrm{res}(r))\) belongs to some active grant interval inside \(I_{\mathrm{scope}}\) and outside every deactivated interval, so \(\mathrm{tin}(\mathrm{res}(r)) \in \mathcal{A}\). Since \(u.\mathrm{min\_tin} \le \mathrm{tin}(\mathrm{res}(r)) \le u.\mathrm{max\_tin}\), the interval \([u.\mathrm{min\_tin}, u.\mathrm{max\_tin}]\) intersects \(\mathcal{A}\), so Layer 2 passes.
+
+Third, suppose Layer 3 runs (meaning \texttt{q.use\_bloom\ =\ true} and \texttt{u.bloom\_saturated\ =\ 0}). Because \texttt{u.bloom\_saturated\ =\ 0}, no leaf in \(u\)'s subtree had \texttt{AMBIT\_KEY\_ANC\_TRUNCATED}, so \texttt{leaf.anc\_tins{[}0..n\_anc-1{]}} records the complete ancestor chain \(\mathrm{anc}(\mathrm{res}(r))\). By Definition 1, some qualifying grant \(x \in \mathrm{anc}^{+}(\mathrm{res}(r))\) authorizes \(r\), so \(\mathrm{tin}(x) = \mathrm{leaf.anc\_tins}[j]\) for some \(0 \le j < n_{\mathrm{anc}}\).
+
+\begin{itemize}
+\tightlist
+\item
+  \emph{Case 1 (\(j \ge 1\)):} \(x\) is a strict ancestor of \(\mathrm{res}(r)\), so \texttt{ambit\_internal\_merge\_entry} inserted \(\mathrm{tin}(x)\) into \(u\)'s Bloom filter (and bitwise-OR propagates it up to \(u\)). Because \(x\) is either a strict container type or untyped/self-referential, \(\mathrm{tin}(x) \in S_{\mathrm{probe}}\) (or an even higher qualifying ancestor \(x' \in \mathrm{anc}^{+}(x)\) is in \(S_{\mathrm{probe}}\), whose \texttt{tin} is at index \(j' > j \ge 1\) and is likewise in \texttt{u.bloom}).
+\item
+  \emph{Case 2 (\(j = 0\) and \(n_{\mathrm{anc}} = 1\)):} \(\mathrm{res}(r)\) is the root itself (\texttt{parent\_tin\ =\ 0}). In this case \texttt{start\_k\ =\ 0}, so \texttt{anc\_tins{[}0{]}\ =\ tin(x)} was inserted into \texttt{u.bloom} and \(\mathrm{tin}(x) \in S_{\mathrm{probe}}\).
+\item
+  \emph{Case 3 (\(j = 0\) and \(n_{\mathrm{anc}} > 1\)):} \(x = \mathrm{res}(r)\) is a non-root node with parent \(y = \mathrm{parent}(x)\), so \(\mathrm{tin}(y) = \mathrm{leaf.anc\_tins}[1]\) was inserted into \texttt{u.bloom}. By our probe construction (Section~\ref{sec-3-4}), whether \(\mathit{perm}\) targets a strict leaf type or is untyped/self-referential, \(\mathrm{tin}(y) \in S_{\mathrm{probe}}\) (unless an even higher qualifying ancestor already covers \(x\), reducing to Case 1).
+\end{itemize}
+
+In every case, at least one probe \(s \in S_{\mathrm{probe}}\) was added to \texttt{u.bloom}. Because a Bloom filter never produces false negatives on inserted elements \cite{ref12}, \texttt{BloomTest(u.bloom,\ s)} returns \texttt{true}, so \texttt{InternalConsistent(u,\ q)} returns \texttt{true}. \(\square\)
+
+\subsection{\texorpdfstring{Exactness and Soundness under \texttt{FORCE\ RLS}}{Exactness and Soundness under FORCE RLS}}\label{sec-4-2}
+
+\textbf{Theorem 2 (Exactness and Soundness).} \emph{When every row's \texttt{ambit\_key} reflects the current resource tree, Algorithm~\ref{alg:1} returns the exact authorized sorted page of Definition 2, and every returned row satisfies Definition 1 regardless of index state.}
+
+\emph{Proof.} Every row in \texttt{bench.products} is protected by PostgreSQL \texttt{FORCE\ ROW\ LEVEL\ SECURITY} evaluating \texttt{ambit\_key\ @\textgreater{}\ ambit.auth\_query(...)}, which invokes \texttt{LeafConsistent} against the exact subtracted interval set \(\mathcal{A}\) computed from the same MVCC snapshot. Thus no unauthorized row can ever be returned, even if an index scan is bypassed or an internal Bloom filter produces false positives (\emph{soundness}). For \emph{exactness}, \texttt{Distance} on any internal node \(u\) returns \(\min_{r \in u} s(r)\) (ascending) or \(-\max_{r \in u} s(r)\) (descending), which is an admissible lower bound on every leaf in \(u\)'s subtree. Standard best-first branch-and-bound on a min-heap therefore pops every matching leaf in non-decreasing order of \texttt{Distance}; Theorem 1 guarantees no authorized leaf is pruned; PostgreSQL breaks \texttt{sort\_val} ties using the secondary \texttt{ORDER\ BY\ id} clause; and stopping at \texttt{LIMIT\ P} yields the exact first \(P\) authorized rows after cursor \(u_q\). \(\square\)
+
+\subsection{Multi-Axis Complexity Comparison}\label{sec-4-3}
+
+\textbf{Theorem 3 (Multi-Axis Cost Bounds).} \emph{Let \(B_L\) and \(B_I\) denote leaf and internal GiST page capacities (about 85 and 13 entries per 8 KB page at \(D=6\)), \(I\) the number of indexed sort orderings, and \(p_{\mathrm{fp}}(u) \le 1 - (1 - (1 - e^{-h n_{\mathrm{anc}}(u)/m})^h)^{|S_{\mathrm{probe}}|}\) the Bloom false-positive probability at internal node \(u\). Then:}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Storage:} Each sort index stores exactly \(N\) leaf tuples of size \(32 + 8D\) bytes, occupying \(O(N \cdot (1 + D/B_L))\) pages per index---only \textbf{1 physical tuple per row}, compared to \(O(N \cdot D)\) physical rows per projection in \cite{ref7}.
+\item
+  \textbf{Reads across \((N, D, \sigma, k, P)\):} Computing \texttt{AmbitQuery} runs once in \(O((G + |\mathcal{D}|) \log(G + |\mathcal{D}|))\) time. When internal Bloom filters are unsaturated at tree level \(\ell\) (effective branching factor covering \(L_\ell\) leaves), pruning discards unauthorized buckets in \(O(1)\) per bucket, yielding \(O(P \log N + P_{\mathrm{fp}})\) page visits, where \(P_{\mathrm{fp}}\) is the small expected number of false-positive internal buckets before the \(P\)-th match. Because ancestor chains are read inline inside each leaf key rather than joined across \(D\) levels, read latency is \textbf{\(O(1)\) in hierarchy depth \(D\)} (up to the slight linear leaf-width factor). When grant fan-out \(k > 256\), disabling Bloom yields streaming kNN cost \(O(\min(P/\sigma, N) / B_L)\)---avoiding the \(O(k \cdot P)\) cliff of projections.
+\item
+  \textbf{Writes and Subtree Moves:} A single row insert writes 1 heap tuple and 1 GiST tuple per index in \(O(I \log N)\) time with amortized \(O(1)\) Euler gap allocation. Moving a subtree of \(N_x\) rows updates \texttt{ambit\_key} on the \(N_x\) affected rows in \(O(N_x \cdot I \log N)\)---independent of depth \(D\) in row count---while deactivating a subtree touches \textbf{zero} application rows (\(O(1)\)).
+\end{enumerate}
+
+Table~\ref{tab:2} summarizes the asymptotic trade-offs across every axis side by side.
+
+\begin{table*}[!tp]
+\centering
+\caption{Asymptotic Big-O comparison across workload axes (\(N\): rows, \(D\): depth, \(\sigma\): selectivity, \(k\): minimal scopes, \(P\): page size, \(I\): indexed orderings, \(N_x\): rows in moved subtree, \(R\): rows scanned to \(P\)-th hit).}
+\label{tab:2}
+\scriptsize
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{@{}
+  >{\raggedright\arraybackslash}p{(\textwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\textwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\textwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\textwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Axis / Metric
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Plain PostgreSQL RLS \cite{ref6}
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ancestor Projections \cite{ref7}
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+AmbitDB GiST (\texttt{pg\_ambit})
+\end{minipage} \\
+\midrule\noalign{}
+Read (uniform, selectivity \(\sigma\)) & \(O((P/\sigma) \cdot D)\) & \(O(k \cdot P \log k + P \cdot D)\) & \(O(P \log N + P_{\mathrm{fp}})\), \textbf{\(O(1)\) in \(D\)} \\
+Read (far-end tail or mid-tree) & \(O(N \cdot D)\) & \(O(k \cdot P \log k + P \cdot D)\) & \(O(P \log N + P_{\mathrm{fp}})\) \\
+Read (high fan-out \(k \gg 256\)) & \(O((P/\sigma) \cdot D)\) & \(O(k \cdot P \log k)\) (degrades linearly) & \(O((P/\sigma)/B_L)\) (Bloom off; dense kNN) \\
+Storage per sort ordering & \(O(N)\) (B-tree only) & \(O(N \cdot D)\) (\(D+1\) copies/row) & \(O(N \cdot (1 + D/B_L))\) (1 entry/row) \\
+Single row insert & \(O(I \log N)\) & \(O(I \cdot D \log(N D))\) & \(O(I \log N)\) \\
+Deactivate / reactivate subtree & \(O(1)\) & \(O(N_x \cdot I \cdot D \log(N D))\) & \textbf{\(O(1)\)} (0 application rows touched) \\
+Move subtree (\(N_x\) rows) & \(O(1)\) (parent pointer) & \(O(N_x \cdot I \cdot D \log(N D))\) & \(O(N_x \cdot I \log N)\) \\
+Security enforcement boundary & Mandatory in-DB RLS & Application ORM library & Mandatory in-DB \texttt{FORCE\ RLS} + C hooks \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table*}
+
+\section{\texorpdfstring{In-Engine Architecture and Four Systems Optimizations (\texttt{pg\_ambit})}{In-Engine Architecture and Four Systems Optimizations (pg\_ambit)}}\label{sec-5}
+
+Moving hierarchical RBAC out of an ORM and directly into PostgreSQL solves two problems at once: it closes every bypass path for raw SQL clients and autonomous agents, and it exposes low-level PostgreSQL hooks (\texttt{GiST}, \texttt{sortsupport}, selectivity estimators, advisory locks, and transaction callbacks) that SQL-only extensions cannot reach. Fig.~\ref{fig:4} shows the full architecture of \texttt{pg\_ambit}.
+
+\begin{figure*}[!tp]
+\centering
+\includegraphics[width=\textwidth]{figures/security-boundary.pdf}
+\caption{Mandatory in-engine security boundary of AmbitDB (pg\_ambit). Untrusted clients connect under registered admin, direct, or delegate database roles; C-memory principal state, ProcessUtility and Executor hooks, FORCE RLS, and the subtree-aware GiST index all execute inside one PostgreSQL backend and MVCC snapshot.}
+\label{fig:4}
+\end{figure*}
+
+
+\subsection{Mandatory Security Boundary in C}\label{sec-5-1}
+
+PostgreSQL applications commonly pass end-user identity to RLS policies via custom session variables (\texttt{SET\ LOCAL\ app.user\_id\ =\ ...}). That pattern is fragile: any SQL injection, misconfigured connection pool, or agent-generated \texttt{SET} statement can spoof \texttt{app.user\_id}, and pooled sessions can leak the previous request's identity across transaction boundaries.
+
+AmbitDB eliminates GUC-based identity altogether. Every connecting database role is registered in \texttt{ambit.db\_roles} in one of three modes: \texttt{admin} (unrestricted DBA/migration role), \texttt{direct} (pinned permanently to one principal and optional \texttt{allowed\_scope}, suitable for autonomous AI agents or per-service roles), or \texttt{delegate} (a trusted backend or PostgREST pooler allowed to call \texttt{ambit.set\_principal(principal\_id)}). Inside \texttt{ambit\_principal.c}, \texttt{ambit.set\_principal()} stores the active principal strictly in \textbf{backend C static memory} (\texttt{g\_delegate\_principal}), invisible to \texttt{SHOW} and unmodifiable by \texttt{SET} or \texttt{set\_config()}. Two PostgreSQL callbacks keep this state airtight:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{RegisterXactCallback} unconditionally zeroes \texttt{g\_delegate\_principal}, per-transaction caches, and action frames on every \texttt{COMMIT}, \texttt{ABORT}, or parallel commit/abort---preventing cross-request pool bleed.
+\item
+  \texttt{RegisterSubXactCallback} pushes and restores \texttt{g\_delegate\_principal} across \texttt{SAVEPOINT} and \texttt{ROLLBACK\ TO\ SAVEPOINT}.
+\end{itemize}
+
+Around execution, \texttt{pg\_ambit.c} installs \texttt{ProcessUtility\_hook}, \texttt{ExecutorStart\_hook}, and \texttt{ExecutorEnd\_hook}. For non-admin roles, \texttt{ProcessUtility\_hook} blocks DDL attempts to alter policies, disable RLS, or touch \texttt{ambit\_sys} internals. \texttt{ExecutorStart\_hook} extracts PostgreSQL's \texttt{updatedCols} bitmap into a C bitmask so row triggers can enforce column-level write permissions (e.g., permitting \texttt{product.edit} while forbidding \texttt{price} changes without \texttt{product.reprice}), and clamps \texttt{statement\_timeout} and \texttt{work\_mem} to superuser-configured ceilings. Every protected table enables \texttt{FORCE\ ROW\ LEVEL\ SECURITY} with policies invoking \texttt{ambit\_key\ @\textgreater{}\ ambit.auth\_query(...)}, ensuring that \texttt{SELECT}, \texttt{INSERT}, \texttt{UPDATE}, and \texttt{DELETE} from any client share the exact same MVCC snapshot.
+
+\subsection{Optimization 1 (PR 2): Bottom-Up Sorted GiST Build and Custom Selectivity}\label{sec-5-2}
+
+Our initial multi-axis benchmark (\texttt{00\_baseline}) uncovered two severe PostgreSQL planner and storage issues that did not show up on isolated 1,000,000-row single-caller tests:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{The small-\(N\) and large-\(P\) planner cliff.} PostgreSQL's built-in containment selectivity estimator (\texttt{contsel}) returns a hardcoded constant \texttt{0.001} for the \texttt{@\textgreater{}} operator. On our 10,000-row table, PostgreSQL estimated \(10{,}000 \times 0.001 = 10\) matching rows---fewer than \texttt{LIMIT\ 20}! Concluding that a bitmap scan over 10 rows plus an in-memory sort would beat streaming GiST kNN, the planner chose \texttt{Bitmap\ Index\ Scan\ +\ Sort}---materializing, heap-fetching, and RLS-filtering \emph{all 10,000 rows} for an Administrator query (139.52 ms, 29,811 buffers!). The exact same cliff struck \texttt{100k} at \texttt{P\ =\ 200} (\texttt{100,000\ *\ 0.001\ =\ 100\ \textless{}\ 200}), taking 19.52 ms (5,245 buffers). Implementing a dedicated selectivity estimator (\texttt{ambit\_key\_matches\_restrict}), which returns exact span fraction for constant \texttt{AmbitQuery} values and a conservative \texttt{0.25} for \texttt{STABLE\ ambit.auth\_query(...)} expressions, ensures streaming GiST kNN always wins for bounded \texttt{LIMIT} queries while selective equality B-trees (such as \texttt{WHERE\ store\_id\ =\ 5000}) still win when appropriate. That single change sped up the 10k Administrator query by \textbf{368x} (139.52 ms to 0.38 ms) and \texttt{100k\ P=200} by \textbf{4.3x} (19.52 ms to 4.45 ms).
+\item
+  \textbf{Sorted GiST bulk build (\texttt{FUNCTION\ 11:\ sortsupport}).} Without \texttt{sortsupport}, PostgreSQL builds a GiST index by buffered top-down insertions, leaving pages \textasciitilde60\% full with overlapping sibling sort ranges. Adding \texttt{ambit\_gist\_sortsupport} ordering leaves strictly by \texttt{(sort\_val,\ tie\_key)} enables PostgreSQL's bottom-up sorted GiST builder, cutting 1,000,000-row index size by \textbf{35.7\%} (193.62 MB to 124.50 MB), eliminating sibling sort-range overlap, and speeding up \(k=10{,}000\) single-product reads by \textbf{34.7x} (59.79 ms / 40,317 buffers down to 1.72 ms / 134 buffers).
+\end{enumerate}
+
+\subsection{Optimization 2 (PR 3): Fine-Grained Locking, Leaf Gap Allocation, and Set-Based Subtree Refresh}\label{sec-5-3}
+
+Multi-axis write and concurrency benchmarking exposed three write bottlenecks:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Global state lock serialization.} Baseline resource creation took \texttt{SELECT\ id\ FROM\ ambit\_sys.state\ WHERE\ id\ =\ 1\ FOR\ UPDATE} and bumped a global \texttt{tree\_version} row on every single product insert, serializing 8 concurrent workers inserting into 8 completely different stores to 326 rows/s at 1M rows. We replaced this with a two-tier advisory lock protocol: normal resource inserts take a shared tree lock \texttt{pg\_advisory\_xact\_lock\_shared(TREE\_LOCK)} plus an exclusive per-parent lock \texttt{pg\_advisory\_xact\_lock(PARENT\_LOCK,\ hashtext(parent\_id))}, while full-tree Euler rebuilds take \texttt{pg\_advisory\_xact\_lock(TREE\_LOCK)} exclusively. Because ordinary leaf inserts never alter existing ancestor intervals, they also skip bumping \texttt{tree\_version}.
+\item
+  \textbf{Exponential Euler gap exhaustion.} Baseline interval allocation gave each new child half of its parent's remaining tail (\texttt{width\ =\ tail\ /\ 2}). On a store holding a \(2^{41}\) span, inserting just 41 consecutive products halved the tail to zero (\texttt{2\^{}41\ /\ 2\^{}41\ =\ 1}), triggering repeated expensive subtree respaces under bulk or concurrent inserts! We fixed this by checking whether the inserted resource type is a strict leaf type (no child type lists it in \texttt{allowed\_parents}): strict leaves allocate exact \texttt{width\ =\ 2} (providing \(2^{40} > 10^{12}\) inserts per store before ever respacing!), while internal container types allocate \texttt{min(tail\ /\ 64,\ parent\_span\ /\ 4096)}.
+\item
+  \textbf{Per-transaction C caches and set-based subtree refresh.} Adding savepoint-safe C caches for ancestor paths, parent gaps, type edges, and policy metadata, replacing SPI UUID generation with zero-SPI \texttt{pg\_strong\_random()}, and rewriting \texttt{ambit\_refresh\_sort\_indexes\_for\_subtree()} as a single set-based recursive CTE with zero-SPI \texttt{ambit\_sys.pack\_key()} (and localized \texttt{SET\ LOCAL\ enable\_seqscan\ =\ off} inside \texttt{ambit\_sys\_enter()}'s GUC nest level so PostgreSQL always uses the index on \texttt{resource\_id} for localized moves) increased 8-worker concurrency at 1M rows by \textbf{5.20x} (326 to 1,697 rows/s), cut 1,000-row transactional bulk inserts by \textbf{1.82x} (2,097 to 1,150 ms), and accelerated 2,000-product region moves by \textbf{1.68x} (617.9 to 367.3 ms).
+\end{enumerate}
+
+\subsection{Optimization 3 (PR 4): Ancestor-Only Bloom and Controlled Ablation Hook}\label{sec-5-4}
+
+Finally, we implemented the ancestor-only Bloom encoding and exact parent-probe mapping from Section~\ref{sec-3-4}, along with a superuser-only (\texttt{PGC\_SUSET}) diagnostic GUC \texttt{ambit.gist\_prune\_mode} accepting \texttt{full} (default), \texttt{euler\_only} (disables Layer 3 Bloom pruning), and \texttt{sort\_only} (disables Layers 2 and 3, keeping only sort-ordered GiST kNN). This hook enables the exact controlled ablation study reported in Section~\ref{sec-6-4} without recompiling the extension.
+
+\section{Evaluation}\label{sec-6}
+
+\subsection{Research Questions}\label{sec-6-1}
+
+We evaluate AmbitDB across five research questions spanning every Big-O axis:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{RQ1 (1M Selectivity \& Position):} How does AmbitDB compare against plain PostgreSQL RLS and Paper 2's ancestor-partitioned projections across dense, sparse, far-end tail, mid-tree far-end, deactivated-subtree, and high-fan-out callers at 1,000,000 products?
+\item
+  \textbf{RQ2 (Controlled Pruning Ablation):} How much does each layer of our three-layer GiST pruning (\texttt{sort\_only} vs.~\texttt{euler\_only} vs.~\texttt{full}) contribute on tail vs.~mid-tree callers?
+\item
+  \textbf{RQ3 (Multi-Axis Big-O Scaling):} How do latency and buffer touches scale with table size \(N \in \{10\text{k}, 100\text{k}, 1\text{M}\}\), hierarchy depth \(D \in \{3, 6, 12\}\), grant fan-out \(k \in [1, 10{,}000]\), and page/cursor depth \(P \in \{20, 200\}\)?
+\item
+  \textbf{RQ4 (Progressive Optimization Impact):} What did each engineering optimization (PRs 2, 3, and 4) contribute independently?
+\item
+  \textbf{RQ5 (Storage, Build, Writes, Moves, and Concurrency):} What are the index size, build time, insert latency, concurrent throughput, and subtree-move costs across all five datasets compared against plain B-trees and Paper 2 projections?
+\end{itemize}
+
+\subsection{Setup, Datasets, and Exactness Verification}\label{sec-6-2}
+
+\textbf{Platform.} All AmbitDB and plain PostgreSQL RLS experiments ran on one Apple M1 Max laptop (10 CPU cores, 32 GB RAM, macOS) inside Docker running PostgreSQL 17.12 (\texttt{pg\_ambit} 1.2). Because all five databases fit in shared buffers, warm-cache \textbf{8 KB buffer hits} (\texttt{shared\_hit\ +\ shared\_read} from \texttt{EXPLAIN\ (ANALYZE,\ BUFFERS,\ FORMAT\ JSON)}) provide an exact, hardware-independent measure of work alongside median execution latency (milliseconds across repeated runs after warm-up). All Paper 2 projection numbers are quoted verbatim from \cite{ref7} (PostgreSQL 16 on the exact same Apple Silicon hardware class and identical 1,000,000-product retail schema).
+
+\textbf{Datasets.} Our reproducible benchmark harness (\texttt{benchmarks/suite.py}) generates five deterministic hierarchies:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{bench\_10k\_d6}: \(N=10{,}000\) products, \(D=6\) (100 stores, 10,133 resources).
+\item
+  \texttt{bench\_100k\_d3}: \(N=100{,}000\) products, \(D=3\) (\texttt{root\ -\textgreater{}\ store\ -\textgreater{}\ product}, 1,000 stores, 101,002 resources).
+\item
+  \texttt{bench\_100k\_d6}: \(N=100{,}000\) products, \(D=6\) (1,000 stores, 101,156 resources).
+\item
+  \texttt{bench\_100k\_d12}: \(N=102{,}400\) products, \(D=12\) (12-level binary-branching hierarchy down to 1,024 stores, 104,447 resources).
+\item
+  \texttt{bench\_1m\_d6}: \(N=1{,}000{,}000\) products, \(D=6\) (5 divisions, 50 chains, 500 regions, 10,000 stores, 1,010,556 resources---matching \cite{ref7}), augmented with two adversarial cases: \texttt{store:5000} (a \textbf{mid-tree far-end store} whose 100 products sit at price \(+1000\) while sitting in the middle of the Euler coordinate space) and a \textbf{deactivated 50\% subtree} (10 of 20 stores deactivated inside \texttt{region:2}).
+\end{itemize}
+
+\textbf{Exactness Verification.} Before timing any read query, the benchmark suite asserts exact row-by-row \texttt{(id,\ price)} equality between AmbitDB's GiST query and an independent ground-truth SQL Euler query. All 308 extension regression tests (including C/SQL security tests, adversarial RLS bypass tests, extension upgrade \texttt{1.0\ -\textgreater{}\ 1.1\ -\textgreater{}\ 1.2}, and PostgREST RS256 JWKS integration tests) pass alongside 100\% exact benchmark verification.
+
+\subsection{RQ1: One-Million-Row Comparison vs.~Plain RLS and Projections}\label{sec-6-3}
+
+Table~\ref{tab:3} and Fig.~\ref{fig:5} report the 1,000,000-product first-page benchmark (\texttt{P\ =\ 20}, ordered by \texttt{(price,\ id)}). Under plain PostgreSQL RLS, latency tracks \(R\)---from 0.93 ms for an administrator to 199.59 ms for a region manager, 3,852.01 ms (927,687 buffers) for a uniform store manager, and over 20 seconds (\textasciitilde4.9 million buffers) for both far-end callers.
+
+AmbitDB serves \textbf{every single primary caller in under 1 millisecond} (0.38--0.91 ms, 109--498 buffers):
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Store manager (mid, uniform, 0.01\%):} 0.614 ms (165 buffers)---\textbf{6,274x faster} than plain RLS (3,852 ms) and \textbf{36.8x faster} than Paper 2 projections (22.6 ms).
+\item
+  \textbf{Far-end high-tin tail (\texttt{chain:50}, 2\%):} 0.383 ms (109 buffers)---\textbf{52,636x faster} than plain RLS (20,160 ms) and \textbf{42.8x faster} than projections (16.4 ms).
+\item
+  \textbf{Far-end mid-tree store (\texttt{store:5000}, 0.01\%):} 0.906 ms (498 buffers)---\textbf{22,620x faster} than plain RLS (20,493 ms).
+\item
+  \textbf{10,000 single-product grants (\(k = 10{,}000\)):} 1.723 ms (134 buffers)---\textbf{226x faster} than Paper 2 projections (390.2 ms), eliminating the high-fan-out cliff completely.
+\item
+  \textbf{Scoped DB role (1 store) and Deactivated 50\% subtree:} 0.501 ms (165 buffers) and 0.764 ms (167 buffers), demonstrating zero overhead for role scope ceilings and instant \(O(1)\) deactivation subtraction.
+\item
+  \textbf{Honest trade-off (\texttt{Scoped\ store\ SQL\ filter}):} When the application query already includes \texttt{WHERE\ store\_id\ =\ 4999}, plain PostgreSQL RLS uses the \texttt{(store\_id,\ price,\ id)} B-tree directly in 0.754 ms (152 buffers), whereas AmbitDB takes 1.604 ms (492 buffers) because it also checks \texttt{ambit\_key} on each fetched store row (still 8x faster than Paper 2's 12.8 ms multi-statement round trip).
+\end{itemize}
+
+\begin{table*}[!tp]
+\centering
+\caption{First page of 20 products sorted by price on 1,000,000 products (\texttt{bench\_1m\_d6}). Plain RLS and AmbitDB ran on PG17; Projections \cite{ref7} reports published PG16 medians on the identical retail hierarchy.}
+\label{tab:3}
+\scriptsize
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule\noalign{}
+Caller (selectivity) & Plain RLS (ms) & RLS (bufs) & Proj. \cite{ref7} (ms) & AmbitDB (ms) & AmbitDB (bufs) & Speedup (RLS / Proj.) \\
+\midrule\noalign{}
+Administrator (100\%) & 0.925 & 156 & 14.0 & \textbf{0.724} & 149 & 1.3x / 19.3x \\
+Division (\textasciitilde20\%) & 2.215 & 501 & --- & \textbf{0.472} & 110 & 4.7x / --- \\
+Region (\texttt{region:250}, 0.2\%) & 199.591 & 49,786 & 18.6 & \textbf{0.547} & 137 & 365x / 34.0x \\
+Store (mid, uniform, 0.01\%) & 3,852.014 & 927,687 & 22.6 & \textbf{0.614} & 165 & 6,274x / 36.8x \\
+Far-end mid-tree (\texttt{store:5000}) & 20,493.280 & 4,925,935 & --- & \textbf{0.906} & 498 & 22,620x / --- \\
+Far-end tail (\texttt{chain:50}, 2\%) & 20,159.665 & 4,907,116 & 16.4 & \textbf{0.383} & 109 & 52,636x / 42.8x \\
+100 stores (\(k=100\), 1\%) & 40.944 & 10,874 & 21.8 & \textbf{0.589} & 128 & 69.5x / 37.0x \\
+10,000 single products (1\%) & --- & --- & 390.2 & \textbf{1.723} & 134 & --- / \textbf{226x} \\
+Scoped DB role (1 store) & --- & --- & --- & \textbf{0.501} & 165 & --- / --- \\
+Deactivated 50\% (\texttt{region:2}) & --- & --- & --- & \textbf{0.764} & 167 & --- / --- \\
+Scoped SQL (\texttt{store\_id=4999}) & \textbf{0.754} & 152 & 12.8 & 1.604 & 492 & 0.47x / 8.0x \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table*}
+
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=3.4pt, ymode=log, log origin=infty, ymin=0.2, ymax=60000,
+    symbolic x coords={Admin,Region,Store,Far-end tail,100 stores,Scoped SQL},
+    xtick=data, x tick label style={rotate=28, anchor=east, font=\scriptsize},
+    ylabel={Median latency (ms, log scale)}, width=0.97\columnwidth, height=5.5cm,
+    enlarge x limits=0.11, grid=major, grid style={gray!15},
+    legend style={font=\scriptsize, at={(0.5,1.03)}, anchor=south, legend columns=2},
+    every axis label/.style={font=\small}, every tick label/.style={font=\scriptsize},
+]
+\addplot[fill=red!55!black, draw=red!55!black] coordinates {
+    (Admin,0.925) (Region,199.591) (Store,3852.014) (Far-end tail,20159.665) (100 stores,40.944) (Scoped SQL,0.754)
+};
+\addplot[fill=gray!55, draw=gray!70!black] coordinates {
+    (Admin,14.0) (Region,18.6) (Store,22.6) (Far-end tail,16.4) (100 stores,21.8) (Scoped SQL,12.8)
+};
+\addplot[fill=blue!65!black, draw=blue!65!black] coordinates {
+    (Admin,0.724) (Region,0.547) (Store,0.614) (Far-end tail,0.383) (100 stores,0.589) (Scoped SQL,1.604)
+};
+\legend{Plain RLS (PG17), Projections \cite{ref7} (PG16), AmbitDB GiST (PG17)}
+\end{axis}
+\end{tikzpicture}
+\caption{Median first-page latency (ms, log scale) on 1,000,000 products comparing Plain PostgreSQL RLS (PG17), Ancestor-Partitioned Projections (PG16), and AmbitDB GiST (PG17).}
+\label{fig:5}
+\end{figure}
+
+
+
+\subsection{RQ2: Controlled Pruning Ablation at 1,000,000 Rows}\label{sec-6-4}
+
+To prove that every layer of our GiST design pulls its weight---and is not accidental---Table~\ref{tab:4} and Fig.~\ref{fig:6} toggle \texttt{ambit.gist\_prune\_mode} across \texttt{sort\_only}, \texttt{euler\_only}, and \texttt{full} on the exact same 1,000,000-row index.
+
+The numbers directly confirm the theory of Section~\ref{sec-2-3}:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{On Far-end high-tin tail (\texttt{chain:50}), Euler bounding boxes do the heavy lifting:} \texttt{sort\_only} scans 12,095 GiST buffers (57.06 ms), whereas enabling Euler \texttt{{[}min\_tin,\ max\_tin{]}} (\texttt{euler\_only}) immediately cuts buffers \textbf{111x} to 109 (0.43 ms) because cheap pages sit strictly below \texttt{chain:50}'s \texttt{tin}.
+\item
+  \textbf{On Far-end mid-tree store (\texttt{store:5000}), Euler bounding boxes fail completely:} \texttt{euler\_only} touches 12,117 buffers (62.74 ms)---saving a mere 25 buffers over \texttt{sort\_only} (12,142 buffers, 63.93 ms) because cheap pages span both sides of \texttt{store:5000}! Enabling the \textbf{ancestor-only Bloom filter} (\texttt{full}) slashes buffers \textbf{24.3x} (12,117 to 498) and latency \textbf{83.4x} (62.74 to 0.75 ms).
+\item
+  \textbf{On Store manager (mid, uniform), Bloom is equally decisive:} \texttt{euler\_only} still scans 2,497 buffers (13.01 ms), whereas \texttt{full} cuts buffers \textbf{15.1x} to 165 (0.50 ms, \textbf{25.9x faster}).
+\end{enumerate}
+
+Notice also that even \texttt{sort\_only} beats plain RLS by 320--400x on far-end callers (63.9 ms vs.~20,431 ms), because evaluating \texttt{LeafConsistent} directly inside the GiST index avoids 980,000 random heap page fetches! Combining all three layers achieves the full \textbf{27,241x to 44,544x} ablation speedup over plain RLS.
+
+\begin{table*}[!tp]
+\centering
+\caption{Controlled pruning ablation on 1,000,000 products (\texttt{bench\_1m\_d6}) via \texttt{ambit.gist\_prune\_mode}. Values are median latency (ms) and 8 KB buffer hits.}
+\label{tab:4}
+\scriptsize
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule\noalign{}
+Caller & Plain RLS & GiST \texttt{sort\_only} & GiST \texttt{euler\_only} & GiST \texttt{full} (Euler+Bloom) & Bloom gain (\texttt{euler} -\textgreater{} \texttt{full}) \\
+\midrule\noalign{}
+Administrator & 0.76 ms (156) & 0.53 ms (149) & 0.54 ms (149) & \textbf{0.53 ms (149)} & 1.0x \\
+Region manager & 213.70 ms (49,786) & 0.90 ms (234) & 0.90 ms (234) & \textbf{0.50 ms (137)} & 1.8x (1.7x bufs) \\
+Store manager (mid) & 3,843.24 ms (927,687) & 10.33 ms (2,497) & 13.01 ms (2,497) & \textbf{0.50 ms (165)} & \textbf{25.9x} (15.1x bufs) \\
+Far-end mid-tree store & 20,431.11 ms (4,925,935) & 63.93 ms (12,142) & 62.74 ms (12,117) & \textbf{0.75 ms (498)} & \textbf{83.4x} (24.3x bufs) \\
+Far-end high-tin tail & 20,490.09 ms (4,907,116) & 57.06 ms (12,095) & \textbf{0.43 ms (109)} & \textbf{0.46 ms (109)} & 1.0x (Euler prunes 111x) \\
+100 stores & 40.94 ms (10,874) & 0.62 ms (132) & 0.54 ms (132) & \textbf{0.59 ms (128)} & 1.0x (dense kNN) \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table*}
+
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=3.3pt, ymode=log, log origin=infty, ymin=50, ymax=15000000,
+    symbolic x coords={Region,Store (mid),Mid-tree far,Tail far},
+    xtick=data, x tick label style={rotate=22, anchor=east, font=\scriptsize},
+    ylabel={8 KB buffer hits (log scale)}, width=0.97\columnwidth, height=5.5cm,
+    enlarge x limits=0.16, grid=major, grid style={gray!15},
+    legend style={font=\scriptsize, at={(0.5,1.03)}, anchor=south, legend columns=2},
+    every axis label/.style={font=\small}, every tick label/.style={font=\scriptsize},
+]
+\addplot[fill=red!55!black, draw=red!55!black] coordinates {
+    (Region,49786) (Store (mid),927687) (Mid-tree far,4925935) (Tail far,4907116)
+};
+\addplot[fill=gray!55, draw=gray!70!black] coordinates {
+    (Region,234) (Store (mid),2497) (Mid-tree far,12142) (Tail far,12095)
+};
+\addplot[fill=orange!75!black, draw=orange!75!black] coordinates {
+    (Region,234) (Store (mid),2497) (Mid-tree far,12117) (Tail far,109)
+};
+\addplot[fill=blue!65!black, draw=blue!65!black] coordinates {
+    (Region,137) (Store (mid),165) (Mid-tree far,498) (Tail far,109)
+};
+\legend{Plain RLS, GiST sort-only, GiST Euler-only, GiST full (Euler+Bloom)}
+\end{axis}
+\end{tikzpicture}
+\caption{Controlled ablation of 8 KB buffer accesses (log scale) on 1,000,000 products. Euler bounds prune tail grants (12,095 to 109 buffers) but miss mid-tree stores (12,117 buffers); adding ancestor-only Bloom filters prunes mid-tree stores by 24x (to 498 buffers).}
+\label{fig:6}
+\end{figure}
+
+
+
+\subsection{\texorpdfstring{RQ3: Multi-Axis Big-O Scaling (\(N\), \(D\), \(k\), \(P\))}{RQ3: Multi-Axis Big-O Scaling (N, D, k, P)}}\label{sec-6-5}
+
+Table~\ref{tab:5} and Fig.~\ref{fig:7} test every Big-O prediction of Theorem 3 independently:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Table size \(N\) (\(10\text{k} \to 100\text{k} \to 1\text{M}\), fixed \(D=6\)):} As \(N\) grows 100x, Plain RLS grows linearly by 126x--142x (30.5 to 360.3 to 3,852 ms for a uniform store; 144.3 to 1,863.4 to 20,493.3 ms for the mid-tree far-end store). Over the exact same 100x table growth, AmbitDB stays flat under 1 ms (0.44 to 0.53 to 0.61 ms and 0.37 to 0.44 to 0.91 ms, Fig.~\ref{fig:7}(a)).
+\item
+  \textbf{Hierarchy depth \(D\) (\(D = 3 \to 6 \to 12\), fixed \(N \approx 100\text{k}\)):} Quadrupling tree depth from 3 to 12 leaves read performance completely flat---0.54, 0.53, and 0.48 ms (159, 142, and 149 buffers) on the uniform store and 0.43, 0.44, and 0.45 ms (130, 109, and 114 buffers) on the far-end mid-tree store---empirically confirming \textbf{\(O(1)\) read complexity in depth \(D\)}.
+\item
+  \textbf{Grant fan-out \(k\) (\(k = 1\) to \(k = 10{,}000\), \(N = 1\text{M}\)):} Fig.~\ref{fig:7}(b) contrasts Paper 2 projections against AmbitDB baseline and AmbitDB optimized. Projections rise linearly with \(k\) (15.5 to 38.9 to 390.2 ms). AmbitDB optimized stays under 0.75 ms across \(k = 1\)--\(500\) stores (112--204 buffers) and finishes \(k = 10{,}000\) single-product grants in 1.72 ms (134 buffers)---because the \(k > 256\) Bloom cutoff hands off cleanly to dense kNN streaming!
+\item
+  \textbf{Page size and cursor depth (\(P\)):} On \texttt{bench\_1m\_d6} (\texttt{region:250}), page 1 (0.588 ms, 137 buffers) and keyset cursor page 5 (0.576 ms, 140 buffers) are identical, confirming \(O(1)\) cursor continuation; scaling page size 10x from \(P = 20\) to \(P = 200\) scales linearly in \(P\) (4.446 ms, 1,299 buffers).
+\end{itemize}
+
+\begin{table*}[!tp]
+\centering
+\caption{Multi-axis scaling across table size \(N\), depth \(D\), grant fan-out \(k\), and page/cursor \(P\) (AmbitDB \texttt{pg\_ambit} 1.2).}
+\label{tab:5}
+\scriptsize
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{@{}lllrrr@{}}
+\toprule\noalign{}
+Axis & Point & Metric / Caller & Plain RLS & AmbitDB GiST (ms) & AmbitDB (bufs) \\
+\midrule\noalign{}
+Size \(N\) (\(D=6\)) & \(N=10\text{k}\) & Store (mid) / Mid-tree far & 30.5 ms / 144.3 ms & 0.438 / 0.371 & 106 / 87 \\
+Size \(N\) (\(D=6\)) & \(N=100\text{k}\) & Store (mid) / Mid-tree far & 360.3 ms / 1,863.4 ms & 0.529 / 0.442 & 142 / 109 \\
+Size \(N\) (\(D=6\)) & \(N=1\text{M}\) & Store (mid) / Mid-tree far & 3,852.0 ms / 20,493.3 ms & 0.614 / 0.906 & 165 / 498 \\
+Depth \(D\) (\(N\approx 100\text{k}\)) & \(D=3\) & Store (mid) / Mid-tree far & --- & 0.543 / 0.427 & 159 / 130 \\
+Depth \(D\) (\(N\approx 100\text{k}\)) & \(D=6\) & Store (mid) / Mid-tree far & --- & 0.529 / 0.442 & 142 / 109 \\
+Depth \(D\) (\(N\approx 100\text{k}\)) & \(D=12\) & Store (mid) / Mid-tree far & --- & 0.482 / 0.451 & 149 / 114 \\
+Fan-out \(k\) (\(N=1\text{M}\)) & \(k=1 / 10 / 50\) stores & First page (\(P=20\)) & --- & 0.617 / 0.735 / 0.742 & 165 / 204 / 132 \\
+Fan-out \(k\) (\(N=1\text{M}\)) & \(k=100 / 200 / 500\) stores & First page (\(P=20\)) & --- & 0.589 / 0.722 / 0.621 & 128 / 123 / 112 \\
+Fan-out \(k\) (\(N=1\text{M}\)) & \(k=10{,}000\) products & First page (\(P=20\)) & --- & \textbf{1.723} & \textbf{134} \\
+Pagination (\(N=1\text{M}\)) & \texttt{region:250} & \(P=20\) p.1 / p.5 cursor / \(P=200\) & --- & 0.588 / 0.576 / 4.446 & 137 / 140 / 1,299 \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table*}
+
+
+\begin{figure*}[!tp]
+\centering
+\begin{tikzpicture}
+\begin{loglogaxis}[
+    name=leftplot,
+    title={(a) Table size scaling ($D=6$, $P=20$)},
+    title style={font=\small},
+    xlabel={Table size $N$ (products)}, ylabel={Median latency (ms)},
+    width=0.47\textwidth, height=5.3cm, grid=major, grid style={gray!20},
+    xmin=8000, xmax=1300000, ymin=0.2, ymax=40000,
+    xtick={10000,100000,1000000}, xticklabels={10k,100k,1M},
+    legend style={font=\scriptsize, at={(0.97,0.34)}, anchor=east, legend columns=1, fill=white, fill opacity=0.9, text opacity=1},
+    every axis label/.style={font=\small}, every tick label/.style={font=\scriptsize},
+]
+\addplot[color=red!65!black, thick, mark=square*] coordinates {(10000,144.259) (100000,1863.367) (1000000,20493.280)};
+\addplot[color=red!45!orange, thick, dashed, mark=triangle*] coordinates {(10000,30.454) (100000,360.264) (1000000,3852.014)};
+\addplot[color=blue!65!black, thick, mark=*] coordinates {(10000,0.371) (100000,0.442) (1000000,0.906)};
+\addplot[color=green!55!black, thick, dashed, mark=diamond*] coordinates {(10000,0.438) (100000,0.529) (1000000,0.614)};
+\legend{Plain RLS (mid-tree far), Plain RLS (mid store), AmbitDB (mid-tree far), AmbitDB (mid store)}
+\end{loglogaxis}
+
+\begin{loglogaxis}[
+    at={(leftplot.outer east)}, anchor=outer west, xshift=0.6cm,
+    title={(b) Grant fan-out scaling ($N=1\text{M}$, $D=6$, $P=20$)},
+    title style={font=\small},
+    xlabel={Number of granted scopes $k$}, ylabel={Median latency (ms)},
+    width=0.47\textwidth, height=5.3cm, grid=major, grid style={gray!20},
+    xmin=0.8, xmax=15000, ymin=0.2, ymax=800,
+    xtick={1,10,100,1000,10000}, xticklabels={1,10,100,1k,10k},
+    legend style={font=\scriptsize, at={(0.03,0.97)}, anchor=north west, legend columns=1},
+    every axis label/.style={font=\small}, every tick label/.style={font=\scriptsize},
+]
+\addplot[color=gray!65!black, thick, dashed, mark=square*] coordinates {(1,15.5) (10,16.3) (45,17.8) (100,20.2) (500,38.9) (10000,390.2)};
+\addplot[color=orange!75!black, thick, dotted, mark=triangle*] coordinates {(1,1.132) (10,1.574) (50,1.291) (100,1.457) (200,1.874) (500,2.642) (10000,59.794)};
+\addplot[color=blue!65!black, thick, mark=*] coordinates {(1,0.617) (10,0.735) (50,0.742) (100,0.589) (200,0.722) (500,0.621) (10000,1.723)};
+\legend{Projections \cite{ref7} (PG16), AmbitDB baseline (PR 1), AmbitDB optimized (PR 4)}
+\end{loglogaxis}
+\end{tikzpicture}
+\caption{Multi-axis Big-O scaling on log-log axes. (a) Table size scaling from 10k to 1M rows (D=6): Plain RLS explodes linearly with N while AmbitDB stays below 1 ms. (b) Grant fan-out scaling from k=1 to k=10,000 at 1M rows: Projections degrade linearly to 390.2 ms while optimized AmbitDB stays under 2 ms.}
+\label{fig:7}
+\end{figure*}
+
+
+
+\subsection{RQ4 \& RQ5: Progressive Optimization Impact, Storage, and Write Concurrency}\label{sec-6-6}
+
+Table~\ref{tab:6} isolates the impact of each optimization PR from Section~\ref{sec-5} across our four committed benchmark snapshots (\texttt{00\_baseline} through \texttt{03\_ancestor\_bloom}):
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{PR 2 (\texttt{sortsupport} + selectivity):} Eliminated the 10k Administrator cliff (\textbf{368x}, 139.52 to 0.38 ms), the 100k \(P=200\) cliff (\textbf{4.3x}, 19.52 to 4.45 ms), and the 1M \(k=10\text{k}\) cliff (\textbf{35.8x}, 59.79 to 1.67 ms), while shrinking the 1M GiST index by \textbf{35.7\%} (193.6 to 124.5 MB) and build time from 60.69 s to 43.73 s.
+\item
+  \textbf{PR 3 (locking + leaf gap + C caches + CTE refresh):} Cut 1M build time further to 23.00 s (and 20.98 s in PR 4), sped up 1M 1,000-row transactional inserts by \textbf{2.06x} (2,097 to 1,018 ms), accelerated 8-worker concurrency by \textbf{4.76x--5.20x} (326 to 1,697 rows/s), and cut 2,000-product region moves nearly in half (617.9 to 297.2--367.3 ms).
+\item
+  \textbf{PR 4 (ancestor-only Bloom):} Cut 1M Store (mid) buffers by \textbf{47\%} (311 to 165) and Far-end mid-tree store buffers by \textbf{51\%} (1,014 to 498) and latency by \textbf{2.5x} (2.26 to 0.91 ms).
+\end{itemize}
+
+\begin{table*}[!tp]
+\centering
+\caption{Progressive impact of each optimization stage across committed benchmark snapshots.}
+\label{tab:6}
+\scriptsize
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule\noalign{}
+Metric & \texttt{00\_baseline} (PR 1) & \texttt{01\_sortsupport} (PR 2) & \texttt{02\_writes\_conc} (PR 3) & \texttt{03\_ancestor\_bloom} (PR 4) & Cumulative Gain \\
+\midrule\noalign{}
+\texttt{10k} Admin (ms / bufs) & 139.52 / 29,811 & \textbf{0.38 / 87} & 0.42 / 87 & \textbf{0.38 / 87} & \textbf{368x faster} \\
+\texttt{100k\ D=6} \(P=200\) (ms / bufs) & 19.52 / 5,245 & \textbf{4.45 / 1,218} & 4.51 / 1,218 & \textbf{4.49 / 1,218} & \textbf{4.34x faster} \\
+\texttt{1M} \texttt{k=10k} prods (ms / bufs) & 59.79 / 40,317 & \textbf{1.67 / 134} & 1.64 / 134 & \textbf{1.72 / 134} & \textbf{34.7x faster} \\
+\texttt{1M} Store mid (ms / bufs) & 1.22 / 303 & 0.69 / 312 & 0.94 / 311 & \textbf{0.61 / 165} & \textbf{1.99x} (-46\% bufs) \\
+\texttt{1M} Mid-tree far (ms / bufs) & 2.11 / 965 & 2.18 / 1,014 & 2.26 / 1,014 & \textbf{0.91 / 498} & \textbf{2.33x} (-48\% bufs) \\
+\texttt{1M} GiST build / size & 60.69 s / 193.6 MB & 43.73 s / \textbf{124.5 MB} & 23.00 s / 124.5 MB & \textbf{20.98 s / 124.5 MB} & \textbf{2.89x} / \textbf{-35.7\%} \\
+\texttt{1M} 1k-row tx bulk (ms) & 2,096.5 & 1,852.2 & \textbf{1,018.1} & 1,149.5 & \textbf{1.82x faster} \\
+\texttt{1M} 8-worker conc (rows/s) & 326.4 & 343.4 & 1,552.6 & \textbf{1,696.6} & \textbf{5.20x higher} \\
+\texttt{1M} Region move 2k rows (ms) & 617.9 & 680.6 & \textbf{297.2} & 367.3 & \textbf{1.68x faster} \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table*}
+
+Finally, Table~\ref{tab:7} summarizes storage and write costs across all five datasets. At 1,000,000 products (\(D=6\)), AmbitDB's single \texttt{(price,\ id)} GiST index occupies \textbf{124.50 MB} (only 2.07x a plain \texttt{(price,\ id)} B-tree of 60.17 MB, and \textbf{5.67x smaller} than Paper 2's 706 MB \texttt{(Price,\ Id)} projection) and builds in \textbf{20.98 s} (\textbf{2.62x faster} than Paper 2's 55 s). Even at depth \(D=12\) (\texttt{100k}), storage grows gently from 9.98 MB (\(D=3\)) to 17.82 MB (\(D=12\))---less than a 1.8x increase for a 4x deeper tree, compared to a 4x linear explosion under projections. Moving a 2,000-product region takes \textbf{367.3 ms} (faster than Paper 2's 501.0 ms for three projections), single-product inserts take \textbf{3.41 ms} (vs.~5.7 ms in Paper 2), and 8 concurrent workers sustain \textbf{1,436--1,850 rows/s} across all five datasets.
+
+\begin{table*}[!tp]
+\centering
+\caption{Storage, index build time, write latency, concurrency, and subtree-move performance across all five datasets (\texttt{03\_ancestor\_bloom}). Paper 2's 1M \texttt{(Price,\ Id)} projection occupied 706 MB, built in 55 s, inserted 1 row in 5.7 ms, and moved 2,000 products in 501.0 ms \cite{ref7}.}
+\label{tab:7}
+\scriptsize
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule\noalign{}
+Dataset & \(N\) & \(D\) & B-tree (MB) & GiST (MB) & Build (s) & 1-Row Ins (ms) & 1k-Tx Bulk (ms) & 8-Worker Conc (rows/s) & Subtree Move (ms / rows) \\
+\midrule\noalign{}
+\texttt{bench\_10k\_d6} & 10,000 & 6 & 0.62 & 1.27 & 0.14 & 5.78 & 1,791.0 & 1,435.8 & 40.1 (500) \\
+\texttt{bench\_100k\_d3} & 100,000 & 3 & 6.03 & 9.98 & 1.76 & 4.15 & 1,151.8 & 1,849.7 & 43.8 (100) \\
+\texttt{bench\_100k\_d6} & 100,000 & 6 & 6.03 & 12.48 & 1.81 & 3.39 & 1,217.1 & 1,645.0 & 128.9 (1,000) \\
+\texttt{bench\_100k\_d12} & 102,400 & 12 & 6.17 & 17.82 & 2.73 & 5.59 & 1,290.6 & 1,755.5 & 184.3 (1,600) \\
+\texttt{bench\_1m\_d6} & 1,000,000 & 6 & 60.17 & \textbf{124.50} & \textbf{20.98} & \textbf{3.41} & 1,149.5 & \textbf{1,696.6} & \textbf{367.3} (2,000) \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table*}
+
+\subsection{Threats to Validity}\label{sec-6-7}
+
+All experiments ran on a single Apple Silicon laptop under Docker with warm buffer caches. Latency figures therefore reflect in-memory CPU and buffer-pin costs rather than NVMe random-I/O latency; however, our primary conclusions also rest on exact 8 KB buffer counts, which predict cold-I/O advantage even more strongly (498 buffers vs.~4.9 million buffers). Our comparison against Paper 2 \cite{ref7} cites published PostgreSQL 16 numbers on the identical 1,000,000-product retail hierarchy rather than re-executing SqlOS on PostgreSQL 17; small version differences cannot explain 15x--226x latency gaps or 5.67x index-size gaps. Our synthetic workloads use uniform prices and balanced fan-out; highly skewed multi-tenant distributions (e.g., one mega-store holding 50\% of all rows) make uniform pages \emph{less} diverse in distinct ancestors, reducing Bloom key load and helping AmbitDB further, whereas inserting concurrently into a single hot parent store serializes on that parent's advisory lock.
+
+\section{Related Work}\label{sec-7}
+
+\subsection{Database-Native Hierarchical RBAC}\label{sec-7-1}
+
+This work is the third step in a progression toward practical database-native authorization. Classic RBAC \cite{ref13}, \cite{ref14} and scoped extensions such as Azure RBAC \cite{ref1}, ROBAC \cite{ref15}, and resource-hierarchy RBAC \cite{ref16} define the semantic model. Paper 1 (SHRBAC \cite{ref6}) brought enforcement into the relational database via inline ancestor walks, proving soundness and fast point checks. Paper 2 \cite{ref7} solved sparse sorted pagination with ancestor-partitioned index projections in SqlOS \cite{ref8}, cutting 1M-row sparse reads from tens of seconds to \textasciitilde20 ms, at the cost of \(O(D)\) storage/write amplification, \(O(k \cdot P)\) high-fan-out degradation, and ORM-level enforcement. AmbitDB eliminates all three drawbacks inside PostgreSQL itself using a single GiST index per sort ordering and mandatory C-level \texttt{FORCE\ RLS}.
+
+\subsection{Multi-Tenant Filtered Search Indexing}\label{sec-7-2}
+
+The closest algorithmic cousin to AmbitDB's internal Bloom summaries in the database literature is \textbf{Curator} \cite{ref17}, an in-memory multi-tenant vector index that embeds per-tenant Bloom filters inside the internal nodes of a shared clustering tree so filtered approximate nearest-neighbor search can skip subtrees lacking a caller's tenant. AmbitDB shares the core intuition of attaching membership summaries to internal search-tree nodes, but solves a substantially different relational systems problem: (i) instead of flat single-tenant labels, AmbitDB indexes \emph{multi-level hierarchies} where naive full-ancestry insertion saturates upper internal filters, motivating our ancestor-only Bloom filter and exact parent-probe mapping; (ii) instead of approximate vector recall, AmbitDB delivers \emph{exact} sorted keyset pagination with interval subtraction for deactivated subtrees and role scope ceilings; and (iii) instead of a standalone in-memory index, AmbitDB runs as a crash-safe, WAL-logged, MVCC PostgreSQL GiST access method integrated directly with \texttt{FORCE\ RLS}.
+
+\subsection{Authorization Services, Policy Compilers, and RLS}\label{sec-7-3}
+
+External Zanzibar-style services \cite{ref3}, OpenFGA \cite{ref18}, \cite{ref19}, and SpiceDB \cite{ref5} excel at point checks (\texttt{Check}) across arbitrary relationship graphs, but struggle with sorted pagination because expanding graphs backwards returns unordered sets subject to result caps and deadlines. To support native SQL sorting and pagination, AuthZed Materialize \cite{ref20} and Auth0 FGA \cite{ref21} stream precomputed permission facts asynchronously into the application's database---introducing eventual consistency and \(O(\text{users} \times \text{objects})\) permission-table churn on grant changes. By indexing \emph{hierarchy structure} rather than \emph{user-object permission pairs}, AmbitDB leaves grant and deactivation changes at \(O(1)\) inside the same ACID transaction.
+
+Policy compilers such as Oso \cite{ref22}, Cerbos \cite{ref23}, and Open Policy Agent \cite{ref24}, along with PostgreSQL Row-Level Security \cite{ref25}, \cite{ref26}, \cite{ref27}, translate policies into SQL \texttt{WHERE} predicates. As Section~\ref{sec-2-3} and Section~\ref{sec-6-3} show, SQL filter predicates alone cannot escape the two-dimension trap without an index that understands both sort order and subtree membership simultaneously.
+
+\subsection{GiST, kNN-GiST, and Tree Encodings}\label{sec-7-4}
+
+Hellerstein, Naughton, and Pfeffer introduced GiST \cite{ref9} as a general template for balanced search trees; PostgreSQL extended GiST with kNN priority-queue distance ordering (\texttt{\textless{}-\textgreater{}}) and bottom-up \texttt{sortsupport} bulk construction \cite{ref28}. Euler tour / nested-set encodings \cite{ref10}, \cite{ref11} and closure tables \cite{ref29} make subtrees contiguous along the \emph{hierarchy} axis, but not along application \emph{sort} axes. AmbitDB bridges these two traditions by placing Euler intervals and ancestor-only Bloom summaries inside a sort-partitioned kNN-GiST tree.
+
+\section{Limitations and Future Work}\label{sec-8}
+
+Several engineering boundaries define clear avenues for future work:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Sort key representation.} Each \texttt{ambit\_key} currently encodes a single IEEE-754 \texttt{float8} sort value plus a 64-bit tie-breaker (\texttt{id}). Numeric prices, timestamps, and scores map directly without precision loss; lexicographic text columns or multi-column composite sort keys require either an order-preserving 64-bit prefix encoding or an extended variable-length sort-key payload inside \texttt{AmbitKeyLeaf} and \texttt{AmbitKeyInternal}.
+\item
+  \textbf{Deep hierarchies and Bloom saturation.} Ancestor chains deeper than \texttt{AMBIT\_MAX\_ANCESTORS\ =\ 16} fall back gracefully to Euler-only pruning (\texttt{bloom\_saturated\ =\ 1}), preserving 0\% false negatives at higher mid-tree scan cost. At 10M+ rows with very high distinct-container fan-out inside a single price slice, adaptive filter sizing (e.g., 8,192-bit internal filters or split-on-bloom heuristics) could keep Level-2 and Level-3 nodes unsaturated even further.
+\item
+  \textbf{Highly selective application predicates.} When a query combines a sparse hierarchical grant with a rare orthogonal SQL filter (\texttt{WHERE\ category\ =\ \textquotesingle{}clearance\textquotesingle{}\ AND\ ...}), GiST kNN skips unauthorized subtrees quickly but still examines authorized rows that fail \texttt{category\ =\ \textquotesingle{}clearance\textquotesingle{}}. Combining equality columns into composite \texttt{ambit\_key} indexes or cost-based planner switching between equality B-trees and GiST kNN is natural future work.
+\item
+  \textbf{Massive subtree moves and single-parent insert hotspots.} Moving a 2,000-product region completes in 367 ms, and moving a 200,000-product division scales linearly as \(O(N_x \log N)\), which should be scheduled as an online batch operation. Likewise, our per-parent advisory lock removes contention across distinct stores (1,697 rows/s across 8 stores) while still serializing concurrent inserts targeting the exact same parent store.
+\end{itemize}
+
+\section{Conclusion}\label{sec-9}
+
+Hierarchical RBAC inside a relational database creates a two-dimension collision between tree membership and sort order. Plain Row-Level Security scans up to \(N\) rows in sort order before filling a page, while ancestor-partitioned index projections duplicate every row \(D+1\) times per index and degrade linearly with grant fan-out \(k\). AmbitDB resolves both problems inside PostgreSQL with a single subtree-aware GiST index per sort ordering and mandatory in-engine \texttt{FORCE\ RLS}. By combining exact Euler interval algebra \((\mathrm{Grants} \cap \mathrm{Scope}) \setminus \mathrm{Deactivated}\), sort-partitioned bottom-up GiST kNN search, and 4,096-bit ancestor-only Bloom filters with exact parent-probe mapping, AmbitDB delivers sub-millisecond sorted pages on 1,000,000 products across every selectivity, position, depth, and grant fan-out---up to 52,636x faster than plain RLS and up to 226x faster and 5.67x smaller than ancestor-partitioned projections---while enforcing tamper-proof C-memory principal isolation inside a single ACID MVCC boundary.
+
+\section*{AI Disclosure}
+
+In accordance with IEEE policy, the author discloses that AI coding and writing assistants (Google Antigravity / Gemini and Anthropic Claude) were used to assist with implementation, benchmarking automation, figure generation, and manuscript editing. All architectural designs, optimization hypotheses, experimental verification criteria, and technical claims were directed and validated by the author.
+
+\balance
+
+\begin{thebibliography}{29}
+\bibitem{ref1} Microsoft, ``What is Azure role-based access control (Azure RBAC)?,'' Microsoft Learn. \url{https://learn.microsoft.com/en-us/azure/role-based-access-control/overview} (accessed Dec. 2026).
+\bibitem{ref2} Microsoft, ``Understand scope for Azure RBAC,'' Microsoft Learn. \url{https://learn.microsoft.com/en-us/azure/role-based-access-control/scope-overview} (accessed Dec. 2026).
+\bibitem{ref3} R. Pang, R. Caceres, M. Burrows, Z. Chen, P. Dave, N. Germer, A. Golynski, K. Graney, N. Kang, L. Kissner, J. L. Korn, A. Parmar, C. D. Richards, and M. Wang, ``Zanzibar: Google's Consistent, Global Authorization System,'' in \emph{Proc. USENIX ATC}, pp. 33--46, 2019.
+\bibitem{ref4} OpenFGA, ``Parent-Child Objects,'' OpenFGA Documentation. \url{https://openfga.dev/docs/modeling/parent-child} (accessed Dec. 2026).
+\bibitem{ref5} AuthZed, ``Protecting a list endpoint,'' SpiceDB Documentation. \url{https://authzed.com/docs/spicedb/modeling/protecting-a-list-endpoint} (accessed Dec. 2026).
+\bibitem{ref6} R. Slaney, ``Database-Native Authorization for Human and Autonomous Principals: The SHRBAC Model,'' in \emph{Proc. IEEE COMPSAC}, 2026.
+\bibitem{ref7} R. Slaney, ``Sorted Pagination of Authorized Rows in Hierarchical Role-Based Access Control,'' Technical Report / Preprint (SqlOS 11.0.0), Oct. 2026. \url{https://github.com/ross-slaney/sqlos}
+\bibitem{ref8} R. Slaney, ``SqlOS,'' open-source library (MIT license), version 11.0.0, Oct. 2026. \url{https://github.com/ross-slaney/sqlos}
+\bibitem{ref9} J. M. Hellerstein, J. F. Naughton, and A. Pfeffer, ``Generalized Search Trees for Database Systems,'' in \emph{Proc. 21st Int. Conf. Very Large Data Bases (VLDB)}, pp. 562--573, 1995.
+\bibitem{ref10} P. F. Dietz, ``Maintaining Order in a Linked List,'' in \emph{Proc. 14th Annu. ACM Symp. Theory of Computing (STOC)}, pp. 122--127, 1982.
+\bibitem{ref11} V. Tropashko, ``Nested Intervals Tree Encoding in SQL,'' \emph{arXiv:cs/0402051}, 2004.
+\bibitem{ref12} B. H. Bloom, ``Space/Time Trade-offs in Hash Coding with Allowable Errors,'' \emph{Commun. ACM}, vol. 13, no. 7, pp. 422--426, 1970.
+\bibitem{ref13} R. Sandhu, E. J. Coyne, H. L. Feinstein, and C. E. Youman, ``Role-Based Access Control Models,'' \emph{IEEE Computer}, vol. 29, no. 2, pp. 38--47, 1996.
+\bibitem{ref14} D. F. Ferraiolo, R. Sandhu, S. Gavrila, D. R. Kuhn, and R. Chandramouli, ``Proposed NIST Standard for Role-Based Access Control,'' \emph{ACM Trans. Information and System Security}, vol. 4, no. 3, pp. 224--274, 2001.
+\bibitem{ref15} Z. Zhang, X. Zhang, and R. Sandhu, ``ROBAC: Scalable Role and Organization Based Access Control Models,'' in \emph{Proc. CollaborateCom}, 2006.
+\bibitem{ref16} N. Solanki et al., ``Resource and Role Hierarchy Based Access Control for Resourceful Systems,'' in \emph{Proc. IEEE COMPSAC}, pp. 396--401, 2018.
+\bibitem{ref17} Y. Jin, Y. Wu, W. Hu, B. M. Maggs, X. Zhang, and D. Zhuo, ``Curator: Efficient Indexing for Multi-Tenant Vector Databases,'' \emph{arXiv:2401.07119}, 2024.
+\bibitem{ref18} OpenFGA, ``Configuration,'' OpenFGA Documentation (listObjectsDeadline, listObjectsMaxResults). \url{https://openfga.dev/docs/getting-started/setup-openfga/configuration} (accessed Dec. 2026).
+\bibitem{ref19} OpenFGA maintainers, reply on ListObjects pagination, OpenFGA GitHub discussion 105, Jan. 2023. \url{https://github.com/orgs/openfga/discussions/105}
+\bibitem{ref20} AuthZed, ``AuthZed Materialize,'' AuthZed Documentation. \url{https://authzed.com/docs/authzed/concepts/authzed-materialize} (accessed Dec. 2026).
+\bibitem{ref21} Auth0, ``Search with permissions,'' Auth0 FGA Documentation. \url{https://docs.fga.dev/integration/advanced/search-with-permissions} (accessed Dec. 2026).
+\bibitem{ref22} Oso, ``Local Authorization,'' Oso Documentation. \url{https://www.osohq.com/docs/develop/facts/local-authorization} (accessed Dec. 2026).
+\bibitem{ref23} Cerbos, ``Filtering resources by permission,'' Cerbos Documentation. \url{https://docs.cerbos.dev/cerbos/latest/recipes/filtering-resources} (accessed Dec. 2026).
+\bibitem{ref24} Open Policy Agent, ``Data Filtering,'' OPA Documentation. \url{https://www.openpolicyagent.org/docs/filtering/} (accessed Dec. 2026).
+\bibitem{ref25} M. Stonebraker and E. Wong, ``Access Control in a Relational Data Base Management System by Query Modification,'' in \emph{Proc. ACM Annual Conf.}, pp. 180--187, 1974.
+\bibitem{ref26} PostgreSQL Global Development Group, ``Row Security Policies,'' PostgreSQL 17 Documentation. \url{https://www.postgresql.org/docs/17/ddl-rowsecurity.html}
+\bibitem{ref27} Supabase, ``Row Level Security performance,'' Supabase Documentation. \url{https://supabase.com/docs/guides/database/postgres/row-level-security-performance} (accessed Dec. 2026).
+\bibitem{ref28} PostgreSQL Global Development Group, ``GiST Indexes,'' PostgreSQL 17 Documentation. \url{https://www.postgresql.org/docs/17/gist.html}
+\bibitem{ref29} B. Karwin, ``Moving Subtrees in Closure Table Hierarchies,'' Percona Blog, Feb. 2011. \url{https://www.percona.com/blog/moving-subtrees-in-closure-table/}
+\end{thebibliography}
+
+\end{document}
