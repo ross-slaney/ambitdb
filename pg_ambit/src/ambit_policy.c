@@ -74,6 +74,81 @@ typedef struct AmbitColPolicy
     char action_keys[AMBIT_MAX_COL_ACTIONS][AMBIT_MAX_ACTION_LEN];
 } AmbitColPolicy;
 
+/* ============================================================================
+ * Per-command C metadata & parent-lookup caches (cleared on xact/subxact/principal reset)
+ * ============================================================================ */
+#define AMBIT_TPOL_CACHE_SLOTS  8
+#define AMBIT_CPOL_CACHE_SLOTS  8
+#define AMBIT_PMETA_CACHE_SLOTS 8
+#define AMBIT_PRES_CACHE_SLOTS  32
+
+typedef struct AmbitTPolCacheEntry
+{
+    bool             valid;
+    TransactionId    xid;
+    CommandId        cid;
+    Oid              relid;
+    AmbitTablePolicy pol;
+} AmbitTPolCacheEntry;
+
+typedef struct AmbitCPolCacheEntry
+{
+    bool            valid;
+    TransactionId   xid;
+    CommandId       cid;
+    Oid             relid;
+    int             n_pols;
+    AmbitColPolicy *pols; /* allocated in TopTransactionContext */
+} AmbitCPolCacheEntry;
+
+typedef struct AmbitPMetaCacheEntry
+{
+    bool          valid;
+    TransactionId xid;
+    CommandId     cid;
+    Oid           parent_table;
+    bool          found;
+    char          tbl_name[NAMEDATALEN * 2 + 8];
+    char          res_col[NAMEDATALEN];
+    char          pk_col[NAMEDATALEN];
+} AmbitPMetaCacheEntry;
+
+typedef struct AmbitPResCacheEntry
+{
+    bool          valid;
+    TransactionId xid;
+    CommandId     cid;
+    Oid           parent_table;
+    Oid           role_oid;
+    bool          check_rls;
+    Oid           val_type;
+    char          val_key[128];
+    bool          found;
+    char          res_id[AMBIT_MAX_PRINCIPAL_LEN];
+} AmbitPResCacheEntry;
+
+static AmbitTPolCacheEntry  g_tpol_cache[AMBIT_TPOL_CACHE_SLOTS];
+static int                  g_tpol_next = 0;
+static AmbitCPolCacheEntry  g_cpol_cache[AMBIT_CPOL_CACHE_SLOTS];
+static int                  g_cpol_next = 0;
+static AmbitPMetaCacheEntry g_pmeta_cache[AMBIT_PMETA_CACHE_SLOTS];
+static int                  g_pmeta_next = 0;
+static AmbitPResCacheEntry  g_pres_cache[AMBIT_PRES_CACHE_SLOTS];
+static int                  g_pres_next = 0;
+
+void
+ambit_policy_xact_reset(void)
+{
+    memset(g_tpol_cache, 0, sizeof(g_tpol_cache));
+    g_tpol_next = 0;
+    memset(g_cpol_cache, 0, sizeof(g_cpol_cache));
+    g_cpol_next = 0;
+    memset(g_pmeta_cache, 0, sizeof(g_pmeta_cache));
+    g_pmeta_next = 0;
+    memset(g_pres_cache, 0, sizeof(g_pres_cache));
+    g_pres_next = 0;
+}
+
 static void
 ambit_col_policy_add_action(AmbitColPolicy *cp, const char *act)
 {
@@ -114,7 +189,20 @@ ambit_col_policy_matches_action(const AmbitColPolicy *cp, const char *active_act
 static void
 ambit_load_table_policy(Oid relid, AmbitTablePolicy *pol)
 {
-    AmbitSysCtx sys_ctx;
+    AmbitSysCtx   sys_ctx;
+    TransactionId cur_xid = GetTopTransactionIdIfAny();
+    CommandId     cur_cid = GetCurrentCommandId(false);
+    int           i;
+
+    for (i = 0; i < AMBIT_TPOL_CACHE_SLOTS; i++)
+    {
+        const AmbitTPolCacheEntry *e = &g_tpol_cache[i];
+        if (e->valid && e->xid == cur_xid && e->cid == cur_cid && e->relid == relid)
+        {
+            *pol = e->pol;
+            return;
+        }
+    }
 
     memset(pol, 0, sizeof(*pol));
 
@@ -209,6 +297,16 @@ ambit_load_table_policy(Oid relid, AmbitTablePolicy *pol)
         ambit_sys_exit(&sys_ctx);
     }
     PG_END_TRY();
+
+    {
+        AmbitTPolCacheEntry *slot = &g_tpol_cache[g_tpol_next];
+        g_tpol_next = (g_tpol_next + 1) % AMBIT_TPOL_CACHE_SLOTS;
+        slot->valid = true;
+        slot->xid = cur_xid;
+        slot->cid = cur_cid;
+        slot->relid = relid;
+        slot->pol = *pol;
+    }
 }
 
 bool
@@ -250,9 +348,28 @@ ambit_load_column_policies(Oid relid, AmbitColPolicy **out_pols, int *out_n)
 {
     AmbitSysCtx   sys_ctx;
     MemoryContext caller_cxt = CurrentMemoryContext;
+    TransactionId cur_xid = GetTopTransactionIdIfAny();
+    CommandId     cur_cid = GetCurrentCommandId(false);
+    int           idx;
 
     *out_pols = NULL;
     *out_n = 0;
+
+    for (idx = 0; idx < AMBIT_CPOL_CACHE_SLOTS; idx++)
+    {
+        const AmbitCPolCacheEntry *e = &g_cpol_cache[idx];
+        if (e->valid && e->xid == cur_xid && e->cid == cur_cid && e->relid == relid)
+        {
+            *out_n = e->n_pols;
+            if (e->n_pols > 0 && e->pols != NULL)
+            {
+                *out_pols = (AmbitColPolicy *) MemoryContextAlloc(
+                    caller_cxt, sizeof(AmbitColPolicy) * e->n_pols);
+                memcpy(*out_pols, e->pols, sizeof(AmbitColPolicy) * e->n_pols);
+            }
+            return;
+        }
+    }
 
     ambit_sys_enter(&sys_ctx);
     PG_TRY();
@@ -334,6 +451,27 @@ ambit_load_column_policies(Oid relid, AmbitColPolicy **out_pols, int *out_n)
         ambit_sys_exit(&sys_ctx);
     }
     PG_END_TRY();
+
+    if (TopTransactionContext != NULL)
+    {
+        AmbitCPolCacheEntry *slot = &g_cpol_cache[g_cpol_next];
+        g_cpol_next = (g_cpol_next + 1) % AMBIT_CPOL_CACHE_SLOTS;
+        slot->valid = true;
+        slot->xid = cur_xid;
+        slot->cid = cur_cid;
+        slot->relid = relid;
+        slot->n_pols = *out_n;
+        if (*out_n > 0 && *out_pols != NULL)
+        {
+            slot->pols = (AmbitColPolicy *) MemoryContextAlloc(
+                TopTransactionContext, sizeof(AmbitColPolicy) * (*out_n));
+            memcpy(slot->pols, *out_pols, sizeof(AmbitColPolicy) * (*out_n));
+        }
+        else
+        {
+            slot->pols = NULL;
+        }
+    }
 }
 
 /*
@@ -420,69 +558,149 @@ ambit_resolve_parent_resource(Oid parent_table, Datum parent_val, Oid parent_val
 {
     char          parent_res_col[NAMEDATALEN] = "resource_id";
     char          parent_pk_col[NAMEDATALEN] = "id";
-    char         *parent_tbl_name = NULL;
+    char          parent_tbl_buf[NAMEDATALEN * 2 + 8] = {0};
+    bool          meta_found = false;
+    bool          meta_hit = false;
     char         *result = NULL;
     AmbitSysCtx   sys_ctx;
     MemoryContext caller_cxt = CurrentMemoryContext;
+    TransactionId cur_xid = GetTopTransactionIdIfAny();
+    CommandId     cur_cid = GetCurrentCommandId(false);
+    Oid           cur_role = GetOuterUserId();
+    char          val_key_buf[128] = {0};
+    bool          has_val_key = false;
+    int           i;
 
-    /* Look up parent table's schema-qualified name, resource_column & PK column via sys */
-    ambit_sys_enter(&sys_ctx);
-    PG_TRY();
+    /* Fast key serialization for common PK types (int8/int4/text) */
+    if (parent_val_type == INT8OID)
     {
-        int ret;
-
-        if (SPI_connect() != SPI_OK_CONNECT)
-            elog(ERROR, "ambit: SPI_connect failed in resolve_parent_resource (meta)");
-
-        ret = SPI_execute_with_args(
-            "SELECT $1::regclass::text",
-            1, (Oid[1]){REGCLASSOID}, (Datum[1]){ObjectIdGetDatum(parent_table)}, (char[1]){' '},
-            true, 1);
-        if (ret == SPI_OK_SELECT && SPI_processed == 1)
-        {
-            bool  isnull;
-            char *s = TextDatumGetCString(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
-            parent_tbl_name = MemoryContextStrdup(caller_cxt, s);
-            pfree(s);
-        }
-
-        ret = SPI_execute_with_args(
-            "SELECT resource_column FROM ambit.table_policies WHERE table_regclass = $1",
-            1, (Oid[1]){REGCLASSOID}, (Datum[1]){ObjectIdGetDatum(parent_table)}, (char[1]){' '},
-            true, 1);
-        if (ret == SPI_OK_SELECT && SPI_processed == 1)
-        {
-            bool  isnull;
-            char *s = TextDatumGetCString(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
-            strlcpy(parent_res_col, s, sizeof(parent_res_col));
-            pfree(s);
-        }
-
-        ret = SPI_execute_with_args(
-            "SELECT a.attname::text "
-            "FROM pg_catalog.pg_index i "
-            "JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] "
-            "WHERE i.indrelid = $1 AND i.indisprimary "
-            "LIMIT 1",
-            1, (Oid[1]){REGCLASSOID}, (Datum[1]){ObjectIdGetDatum(parent_table)}, (char[1]){' '},
-            true, 1);
-        if (ret == SPI_OK_SELECT && SPI_processed == 1)
-        {
-            bool  isnull;
-            char *s = TextDatumGetCString(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
-            strlcpy(parent_pk_col, s, sizeof(parent_pk_col));
-            pfree(s);
-        }
-
-        SPI_finish();
+        snprintf(val_key_buf, sizeof(val_key_buf), "%lld", (long long) DatumGetInt64(parent_val));
+        has_val_key = true;
     }
-    PG_FINALLY();
+    else if (parent_val_type == INT4OID)
     {
-        ambit_sys_exit(&sys_ctx);
+        snprintf(val_key_buf, sizeof(val_key_buf), "%d", (int) DatumGetInt32(parent_val));
+        has_val_key = true;
     }
-    PG_END_TRY();
+    else if (parent_val_type == TEXTOID || parent_val_type == VARCHAROID)
+    {
+        char *s = TextDatumGetCString(parent_val);
+        if (strlen(s) < sizeof(val_key_buf))
+        {
+            strlcpy(val_key_buf, s, sizeof(val_key_buf));
+            has_val_key = true;
+        }
+        pfree(s);
+    }
 
-    if (parent_tbl_name == NULL)
+    if (has_val_key)
+    {
+        for (i = 0; i < AMBIT_PRES_CACHE_SLOTS; i++)
+        {
+            const AmbitPResCacheEntry *e = &g_pres_cache[i];
+            if (e->valid && e->xid == cur_xid && e->cid == cur_cid &&
+                e->parent_table == parent_table && e->role_oid == cur_role &&
+                e->check_rls == check_rls && e->val_type == parent_val_type &&
+                strcmp(e->val_key, val_key_buf) == 0)
+            {
+                return e->found ? MemoryContextStrdup(caller_cxt, e->res_id) : NULL;
+            }
+        }
+    }
+
+    /* Check per-command parent table metadata cache */
+    for (i = 0; i < AMBIT_PMETA_CACHE_SLOTS; i++)
+    {
+        const AmbitPMetaCacheEntry *e = &g_pmeta_cache[i];
+        if (e->valid && e->xid == cur_xid && e->cid == cur_cid && e->parent_table == parent_table)
+        {
+            meta_hit = true;
+            meta_found = e->found;
+            if (meta_found)
+            {
+                strlcpy(parent_tbl_buf, e->tbl_name, sizeof(parent_tbl_buf));
+                strlcpy(parent_res_col, e->res_col, sizeof(parent_res_col));
+                strlcpy(parent_pk_col, e->pk_col, sizeof(parent_pk_col));
+            }
+            break;
+        }
+    }
+
+    if (!meta_hit)
+    {
+        /* Look up parent table's schema-qualified name, resource_column & PK column via sys */
+        ambit_sys_enter(&sys_ctx);
+        PG_TRY();
+        {
+            int ret;
+
+            if (SPI_connect() != SPI_OK_CONNECT)
+                elog(ERROR, "ambit: SPI_connect failed in resolve_parent_resource (meta)");
+
+            ret = SPI_execute_with_args(
+                "SELECT $1::regclass::text",
+                1, (Oid[1]){REGCLASSOID}, (Datum[1]){ObjectIdGetDatum(parent_table)}, (char[1]){' '},
+                true, 1);
+            if (ret == SPI_OK_SELECT && SPI_processed == 1)
+            {
+                bool  isnull;
+                char *s = TextDatumGetCString(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+                strlcpy(parent_tbl_buf, s, sizeof(parent_tbl_buf));
+                meta_found = true;
+                pfree(s);
+            }
+
+            ret = SPI_execute_with_args(
+                "SELECT resource_column FROM ambit.table_policies WHERE table_regclass = $1",
+                1, (Oid[1]){REGCLASSOID}, (Datum[1]){ObjectIdGetDatum(parent_table)}, (char[1]){' '},
+                true, 1);
+            if (ret == SPI_OK_SELECT && SPI_processed == 1)
+            {
+                bool  isnull;
+                char *s = TextDatumGetCString(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+                strlcpy(parent_res_col, s, sizeof(parent_res_col));
+                pfree(s);
+            }
+
+            ret = SPI_execute_with_args(
+                "SELECT a.attname::text "
+                "FROM pg_catalog.pg_index i "
+                "JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] "
+                "WHERE i.indrelid = $1 AND i.indisprimary "
+                "LIMIT 1",
+                1, (Oid[1]){REGCLASSOID}, (Datum[1]){ObjectIdGetDatum(parent_table)}, (char[1]){' '},
+                true, 1);
+            if (ret == SPI_OK_SELECT && SPI_processed == 1)
+            {
+                bool  isnull;
+                char *s = TextDatumGetCString(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+                strlcpy(parent_pk_col, s, sizeof(parent_pk_col));
+                pfree(s);
+            }
+
+            SPI_finish();
+        }
+        PG_FINALLY();
+        {
+            ambit_sys_exit(&sys_ctx);
+        }
+        PG_END_TRY();
+
+        {
+            AmbitPMetaCacheEntry *slot = &g_pmeta_cache[g_pmeta_next];
+            g_pmeta_next = (g_pmeta_next + 1) % AMBIT_PMETA_CACHE_SLOTS;
+            slot->valid = true;
+            slot->xid = cur_xid;
+            slot->cid = cur_cid;
+            slot->parent_table = parent_table;
+            slot->found = meta_found;
+            strlcpy(slot->tbl_name, parent_tbl_buf, sizeof(slot->tbl_name));
+            strlcpy(slot->res_col, parent_res_col, sizeof(slot->res_col));
+            strlcpy(slot->pk_col, parent_pk_col, sizeof(slot->pk_col));
+        }
+    }
+
+    if (!meta_found)
         return NULL;
 
     /* Now query parent_table (either as caller for RLS check, or as sys) */
@@ -499,7 +717,7 @@ ambit_resolve_parent_resource(Oid parent_table, Datum parent_val, Oid parent_val
         initStringInfo(&sql);
         appendStringInfo(&sql, "SELECT %s::text FROM %s WHERE %s = $1",
                          quote_identifier(parent_res_col),
-                         parent_tbl_name,
+                         parent_tbl_buf,
                          quote_identifier(parent_pk_col));
 
         ret = SPI_execute_with_args(sql.data, 1,
@@ -528,43 +746,50 @@ ambit_resolve_parent_resource(Oid parent_table, Datum parent_val, Oid parent_val
     }
     PG_END_TRY();
 
-    pfree(parent_tbl_name);
+    if (has_val_key)
+    {
+        AmbitPResCacheEntry *slot = &g_pres_cache[g_pres_next];
+        g_pres_next = (g_pres_next + 1) % AMBIT_PRES_CACHE_SLOTS;
+        slot->valid = true;
+        slot->xid = cur_xid;
+        slot->cid = cur_cid;
+        slot->parent_table = parent_table;
+        slot->role_oid = cur_role;
+        slot->check_rls = check_rls;
+        slot->val_type = parent_val_type;
+        strlcpy(slot->val_key, val_key_buf, sizeof(slot->val_key));
+        slot->found = (result != NULL);
+        if (result != NULL)
+            strlcpy(slot->res_id, result, sizeof(slot->res_id));
+        else
+            slot->res_id[0] = '\0';
+    }
+
     return result;
 }
 
 static char *
 ambit_generate_resource_id(const char *resource_type)
 {
-    AmbitSysCtx   sys_ctx;
-    char         *res = NULL;
-    MemoryContext caller_cxt = CurrentMemoryContext;
+    unsigned char raw[16];
+    size_t        tlen = strlen(resource_type);
+    char         *res;
 
-    ambit_sys_enter(&sys_ctx);
-    PG_TRY();
-    {
-        int ret;
-        if (SPI_connect() != SPI_OK_CONNECT)
-            elog(ERROR, "ambit: SPI_connect failed in generate_resource_id");
+    if (!pg_strong_random(raw, sizeof(raw)))
+        elog(ERROR, "ambit: pg_strong_random failed generating resource_id");
 
-        ret = SPI_execute_with_args(
-            "SELECT $1 || ':' || pg_catalog.gen_random_uuid()::text",
-            1, (Oid[1]){TEXTOID}, (Datum[1]){CStringGetTextDatum(resource_type)}, (char[1]){' '},
-            true, 1);
-        if (ret == SPI_OK_SELECT && SPI_processed == 1)
-        {
-            bool  isnull;
-            char *s = TextDatumGetCString(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
-            res = MemoryContextStrdup(caller_cxt, s);
-            pfree(s);
-        }
-        SPI_finish();
-    }
-    PG_FINALLY();
-    {
-        ambit_sys_exit(&sys_ctx);
-    }
-    PG_END_TRY();
+    /* RFC 4122 UUID version 4 */
+    raw[6] = (raw[6] & 0x0f) | 0x40;
+    raw[8] = (raw[8] & 0x3f) | 0x80;
 
+    res = (char *) palloc(tlen + 38);
+    snprintf(res, tlen + 38,
+             "%s:%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             resource_type,
+             raw[0], raw[1], raw[2], raw[3],
+             raw[4], raw[5], raw[6], raw[7],
+             raw[8], raw[9], raw[10], raw[11],
+             raw[12], raw[13], raw[14], raw[15]);
     return res;
 }
 

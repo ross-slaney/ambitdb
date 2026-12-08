@@ -513,6 +513,11 @@ RETURNS ambit.ambit_key
 AS 'MODULE_PATHNAME', 'ambit_pack_key'
 LANGUAGE C IMMUTABLE STRICT;
 
+CREATE FUNCTION ambit_sys.is_refreshing_keys()
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'ambit_is_refreshing_keys_sql'
+LANGUAGE C VOLATILE;
+
 CREATE FUNCTION ambit.auth_query(
     p_permission text,
     p_cursor_val double precision DEFAULT NULL,
@@ -1202,18 +1207,29 @@ BEGIN
         EXECUTE pg_catalog.format(
             'CREATE OR REPLACE FUNCTION ambit_sys.%I() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $fn$ '
             'BEGIN '
+            '  IF ambit_sys.is_refreshing_keys() THEN '
+            '    RETURN NEW; '
+            '  END IF; '
+            '  IF TG_OP = ''UPDATE'' AND NOT (NEW.%I IS DISTINCT FROM OLD.%I OR NEW.%I IS DISTINCT FROM OLD.%I OR NEW.%I IS DISTINCT FROM OLD.%I) THEN '
+            '    RETURN NEW; '
+            '  END IF; '
             '  IF NEW.%I IS NOT NULL THEN '
             '    NEW.%I := ambit.make_key((NEW.%I)::double precision, (NEW.%I)::bigint, NEW.%I); '
             '  END IF; '
             '  RETURN NEW; '
             'END; $fn$',
-            v_fn_ident, v_res_col, v_key_col, p_sort_expr, p_tie_col, v_res_col
+            v_fn_ident,
+            p_sort_expr, p_sort_expr, p_tie_col, p_tie_col, v_res_col, v_res_col,
+            v_res_col, v_key_col, p_sort_expr, p_tie_col, v_res_col
         );
     ELSE
         EXECUTE pg_catalog.format(
             'CREATE OR REPLACE FUNCTION ambit_sys.%I() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $fn$ '
             'DECLARE v_sort double precision; '
             'BEGIN '
+            '  IF ambit_sys.is_refreshing_keys() THEN '
+            '    RETURN NEW; '
+            '  END IF; '
             '  IF NEW.%I IS NOT NULL THEN '
             '    EXECUTE %L INTO v_sort USING NEW; '
             '    NEW.%I := ambit.make_key(v_sort, (NEW.%I)::bigint, NEW.%I); '
