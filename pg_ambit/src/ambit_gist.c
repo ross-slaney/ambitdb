@@ -435,6 +435,10 @@ ambit_internal_consistent(const AmbitKeyInternal *in, const AmbitQuery *q)
     if (q->n_intervals == 0)
         return false;
 
+    /* Ablation hook: sort_only skips Euler bounding box & Bloom pruning */
+    if (ambit_gist_prune_mode == AMBIT_PRUNE_SORT_ONLY)
+        return true;
+
     /* 4. Bounding-box + binary-searched interval overlap on [min_tin, max_tin] */
     if (in->max_tin < q->min_auth_tin || in->min_tin > q->max_auth_tin)
         return false;
@@ -443,7 +447,11 @@ ambit_internal_consistent(const AmbitKeyInternal *in, const AmbitQuery *q)
                                         ambit_query_intervals(q), q->n_intervals))
         return false;
 
-    /* 5. Hierarchical Ancestor Bloom Filter pruning (0% false negatives!) */
+    /* Ablation hook: euler_only skips Ancestor Bloom filter pruning */
+    if (ambit_gist_prune_mode == AMBIT_PRUNE_EULER_ONLY)
+        return true;
+
+    /* 5. Hierarchical Ancestor-Only Bloom Filter pruning (0% false negatives!) */
     if ((q->flags & AMBIT_QFLAG_USE_BLOOM) && !in->bloom_saturated)
     {
         const uint64 *scopes = ambit_query_scopes(q);
@@ -545,7 +553,16 @@ ambit_internal_merge_entry(AmbitKeyInternal *acc, const AmbitKeyHeader *hdr, boo
         }
         else if (!acc->bloom_saturated)
         {
-            for (k = 0; k < leaf->n_anc; k++)
+            /*
+             * Ancestor-Only Internal Bloom Filter: omit leaf->anc_tins[0]
+             * (the leaf row's own high-cardinality tin) whenever the leaf has
+             * a parent (n_anc > 1). This cuts Level-2 internal Bloom key load
+             * nearly in half so Bloom pruning stays unsaturated higher up the
+             * GiST tree, while ambit_compute_auth_set() maps direct-leaf grants
+             * to parent_tin to guarantee 0% false negatives.
+             */
+            uint8 start_k = (leaf->n_anc > 1) ? 1 : 0;
+            for (k = start_k; k < leaf->n_anc; k++)
                 ambit_bloom_add(acc->bloom, leaf->anc_tins[k]);
         }
     }

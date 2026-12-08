@@ -18,10 +18,18 @@ PG_MODULE_MAGIC;
 
 void _PG_init(void);
 
-/* Configurable PGC_SUSET resource limits */
+/* Configurable PGC_SUSET resource limits & ablation mode */
 int  ambit_max_statement_timeout_ms = 30000;
 int  ambit_max_work_mem_kb = 65536;
 bool ambit_enforce_limits = true;
+int  ambit_gist_prune_mode = AMBIT_PRUNE_FULL;
+
+static const struct config_enum_entry ambit_gist_prune_mode_options[] = {
+    {"full", AMBIT_PRUNE_FULL, false},
+    {"euler_only", AMBIT_PRUNE_EULER_ONLY, false},
+    {"sort_only", AMBIT_PRUNE_SORT_ONLY, false},
+    {NULL, 0, false}
+};
 
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 static ExecutorStart_hook_type  prev_ExecutorStart  = NULL;
@@ -634,6 +642,19 @@ _PG_init(void)
         NULL,
         &ambit_enforce_limits,
         true,
+        PGC_SUSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
+    DefineCustomEnumVariable(
+        "ambit.gist_prune_mode",
+        "GiST internal-node pruning mode for benchmarking/ablation (full, euler_only, sort_only).",
+        NULL,
+        &ambit_gist_prune_mode,
+        AMBIT_PRUNE_FULL,
+        ambit_gist_prune_mode_options,
         PGC_SUSET,
         0,
         NULL,
