@@ -1,0 +1,74 @@
+services:
+  db:
+    image: ${AMBITDB_IMAGE:-ghcr.io/ross-slaney/ambitdb:0.3.0}
+    environment:
+      POSTGRES_DB: ambit_todos
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ambit-local-dev}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./schema.sql:/docker-entrypoint-initdb.d/020-schema.sql:ro
+      - ./seed_local.sql:/docker-entrypoint-initdb.d/030-seed-local.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ambit_todos"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+
+  # Local Dev OIDC Stub — in production use AmbitDB Cloud OIDC, SqlOS, Clerk, Auth0, or Entra ID.
+  oidc:
+    build:
+      context: ./dev-oidc
+    environment:
+      PORT: "8081"
+      OIDC_ISSUER: http://localhost:8081
+      OIDC_DEFAULT_AUDIENCE: ambitdb:db:local
+      JWKS_OUTPUT_PATH: /shared/jwks.json
+    ports:
+      - "8081:8081"
+    volumes:
+      - oidc_jwks:/shared
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8081/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  # Stock, unmodified open-source PostgREST
+  rest:
+    image: postgrest/postgrest:v12.2.8
+    depends_on:
+      db:
+        condition: service_healthy
+      oidc:
+        condition: service_healthy
+    environment:
+      PGRST_DB_URI: postgres://postgrest_api:pgrst-local-dev@db:5432/ambit_todos
+      PGRST_DB_SCHEMAS: public,app
+      PGRST_DB_ANON_ROLE: postgrest_api
+      PGRST_DB_PRE_REQUEST: ambit.postgrest_pre_request
+      PGRST_DB_CHANNEL_ENABLED: "false"
+      PGRST_JWT_SECRET: "@/shared/jwks.json"
+      PGRST_JWT_AUD: ambitdb:db:local
+    ports:
+      - "3000:3000"
+    volumes:
+      - oidc_jwks:/shared:ro
+
+  web:
+    build:
+      context: .
+    depends_on:
+      - rest
+      - oidc
+    environment:
+      VITE_REST_URL: http://localhost:3000
+      VITE_OIDC_ISSUER: http://localhost:8081
+      VITE_OIDC_CLIENT_ID: todo-react-local
+      VITE_OIDC_AUDIENCE: ambitdb:db:local
+    ports:
+      - "5173:5173"
+
+volumes:
+  oidc_jwks:

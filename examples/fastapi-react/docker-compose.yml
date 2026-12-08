@@ -1,0 +1,39 @@
+services:
+  db:
+    image: ${AMBITDB_IMAGE:-ghcr.io/ross-slaney/ambitdb:latest}
+    environment:
+      POSTGRES_DB: ambit_demo
+      # Local demo only: avoids committing credentials. Use SCRAM-SHA-256 and TLS in production.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./backend/schema.sql:/docker-entrypoint-initdb.d/020-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ambit_demo"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+
+  backend:
+    build:
+      context: ./backend
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://app_api@db:5432/ambit_demo
+      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      AMBIT_DEBUG_SQL: "1"
+    ports:
+      - "8000:8000"
+
+  frontend:
+    build:
+      context: ./frontend
+    depends_on:
+      - backend
+    environment:
+      VITE_API_PROXY_TARGET: http://backend:8000
+    ports:
+      - "5173:5173"

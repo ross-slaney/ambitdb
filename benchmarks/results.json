@@ -1,0 +1,492 @@
+{
+  "timestamp_utc": "2026-12-07 04:54:24 UTC",
+  "host": {
+    "os": "Darwin 27.2.0",
+    "arch": "arm64",
+    "cpu": "Apple M1 Max",
+    "cpu_cores": 10,
+    "ram_gb": 32.0
+  },
+  "setup": {
+    "postgres_version": "17.12 (Debian 17.12-1.pgdg12+1)",
+    "shared_buffers": "512MB",
+    "work_mem": "64MB",
+    "resource_count": 1010556,
+    "product_count": 1000000,
+    "timings": {
+      "load_resources_s": 17.18,
+      "rebuild_euler_s": 16.81,
+      "load_products_s": 16.4,
+      "build_btrees_s": 0.57,
+      "grants_and_rls_s": 0.33,
+      "build_gist_s": 61.62,
+      "vacuum_analyze_s": 1.42,
+      "setup_total_s": 114.42
+    },
+    "storage": {
+      "products_heap_mb": 240.0,
+      "products_total_mb": 696.5,
+      "gist_price_index_mb": 193.8,
+      "btree_price_index_mb": 60.2,
+      "btree_store_price_index_mb": 105.2,
+      "paper2_price_projection_mb": 706.0
+    }
+  },
+  "paper2_callers": [
+    {
+      "caller": "Administrator",
+      "visible_rows": 1000000,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 1.028,
+        "planning_ms": 0.037,
+        "shared_hit": 220,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 0.709,
+        "planning_ms": 0.019,
+        "shared_hit": 158,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_btree"
+        ],
+        "runs": 7
+      },
+      "paper2_pg16": {
+        "a_ms": 5.6,
+        "a_rows": 20,
+        "b_ms": 14.0,
+        "b_rows": 40
+      }
+    },
+    {
+      "caller": "Region manager",
+      "visible_rows": 2000,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 0.795,
+        "planning_ms": 0.027,
+        "shared_hit": 201,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 170.7,
+        "planning_ms": 0.03,
+        "shared_hit": 55941,
+        "shared_read": 0,
+        "rows_removed": 9286,
+        "indexes": [
+          "idx_bench_price_btree"
+        ],
+        "runs": 7
+      },
+      "paper2_pg16": {
+        "a_ms": 416.8,
+        "a_rows": 9306,
+        "b_ms": 18.6,
+        "b_rows": 80
+      }
+    },
+    {
+      "caller": "Store manager",
+      "visible_rows": 100,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 0.947,
+        "planning_ms": 0.032,
+        "shared_hit": 352,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 3711.589,
+        "planning_ms": 0.04,
+        "shared_hit": 1106644,
+        "shared_read": 0,
+        "rows_removed": 184185,
+        "indexes": [
+          "idx_bench_price_btree"
+        ],
+        "runs": 1
+      },
+      "paper2_pg16": {
+        "a_ms": 8420.0,
+        "a_rows": 184205,
+        "b_ms": 22.6,
+        "b_rows": 80
+      }
+    },
+    {
+      "caller": "100 stores",
+      "visible_rows": 10000,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 1.344,
+        "planning_ms": 0.045,
+        "shared_hit": 591,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 38.647,
+        "planning_ms": 0.038,
+        "shared_hit": 13131,
+        "shared_read": 0,
+        "rows_removed": 2093,
+        "indexes": [
+          "idx_bench_price_btree"
+        ],
+        "runs": 7
+      },
+      "paper2_pg16": {
+        "a_ms": 107.6,
+        "a_rows": 2233,
+        "b_ms": 21.8,
+        "b_rows": 4040
+      }
+    },
+    {
+      "caller": "10,000 single products",
+      "visible_rows": 10000,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 60.716,
+        "planning_ms": 0.047,
+        "shared_hit": 40325,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 86.838,
+        "planning_ms": 0.038,
+        "shared_hit": 49528,
+        "shared_read": 0,
+        "rows_removed": 1538,
+        "indexes": [
+          "idx_bench_price_btree"
+        ],
+        "runs": 7
+      },
+      "paper2_pg16": {
+        "a_ms": 70.8,
+        "a_rows": 1452,
+        "b_ms": 390.2,
+        "b_rows": 20040
+      }
+    },
+    {
+      "caller": "Far end (chain:50)",
+      "visible_rows": 20000,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 0.851,
+        "planning_ms": 0.034,
+        "shared_hit": 167,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 19339.109,
+        "planning_ms": 0.06,
+        "shared_hit": 5886885,
+        "shared_read": 738,
+        "rows_removed": 980000,
+        "indexes": [
+          "idx_bench_price_btree"
+        ],
+        "runs": 1
+      },
+      "paper2_pg16": {
+        "a_ms": 44208.0,
+        "a_rows": 980020,
+        "b_ms": 16.4,
+        "b_rows": 80
+      }
+    },
+    {
+      "caller": "Scoped store manager",
+      "visible_rows": 100,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 3.871,
+        "planning_ms": 0.044,
+        "shared_hit": 1530,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist",
+          "idx_bench_store_price_btree"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 0.808,
+        "planning_ms": 0.034,
+        "shared_hit": 152,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_store_price_btree"
+        ],
+        "runs": 7
+      },
+      "paper2_pg16": {
+        "a_ms": 5.4,
+        "a_rows": 20,
+        "b_ms": 12.8,
+        "b_rows": 40
+      }
+    },
+    {
+      "caller": "Scoped DB role (store:5000)",
+      "visible_rows": 100,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 1.113,
+        "planning_ms": 0.037,
+        "shared_hit": 357,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 3613.224,
+        "planning_ms": 0.027,
+        "shared_hit": 1106644,
+        "shared_read": 0,
+        "rows_removed": 184185,
+        "indexes": [
+          "idx_bench_price_btree"
+        ],
+        "runs": 1
+      },
+      "paper2_pg16": null
+    }
+  ],
+  "rq3_sweep": [
+    {
+      "stores": 1,
+      "visible_rows": 100,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 1.221,
+        "planning_ms": 0.036,
+        "shared_hit": 352,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 3540.173,
+        "planning_ms": 0.028,
+        "shared_hit": 1106644,
+        "shared_read": 0,
+        "rows_removed": 184185,
+        "indexes": [
+          "idx_bench_price_btree"
+        ],
+        "runs": 1
+      },
+      "paper2_pg16": {
+        "a_ms": 11707.8,
+        "a_rows": 193501,
+        "b_ms": 15.5,
+        "b_rows": 80
+      }
+    },
+    {
+      "stores": 10,
+      "visible_rows": 1000,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 1.321,
+        "planning_ms": 0.044,
+        "shared_hit": 287,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 361.971,
+        "planning_ms": 0.039,
+        "shared_hit": 111824,
+        "shared_read": 0,
+        "rows_removed": 18582,
+        "indexes": [
+          "idx_bench_price_btree"
+        ],
+        "runs": 7
+      },
+      "paper2_pg16": {
+        "a_ms": 1295.4,
+        "a_rows": 19481,
+        "b_ms": 16.3,
+        "b_rows": 440
+      }
+    },
+    {
+      "stores": 45,
+      "visible_rows": 4500,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 1.321,
+        "planning_ms": 0.041,
+        "shared_hit": 396,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 168.857,
+        "planning_ms": 0.034,
+        "shared_hit": 54016,
+        "shared_read": 0,
+        "rows_removed": 8935,
+        "indexes": [
+          "idx_bench_price_btree"
+        ],
+        "runs": 7
+      },
+      "paper2_pg16": {
+        "a_ms": 204.3,
+        "a_rows": 3825,
+        "b_ms": 17.8,
+        "b_rows": 1840
+      }
+    },
+    {
+      "stores": 100,
+      "visible_rows": 10000,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 1.439,
+        "planning_ms": 0.043,
+        "shared_hit": 596,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 41.98,
+        "planning_ms": 0.037,
+        "shared_hit": 13136,
+        "shared_read": 0,
+        "rows_removed": 2093,
+        "indexes": [
+          "idx_bench_price_btree"
+        ],
+        "runs": 7
+      },
+      "paper2_pg16": {
+        "a_ms": 105.5,
+        "a_rows": 1928,
+        "b_ms": 20.2,
+        "b_rows": 4040
+      }
+    },
+    {
+      "stores": 500,
+      "visible_rows": 50000,
+      "ambit_gist": {
+        "timed_out": false,
+        "median_ms": 2.708,
+        "planning_ms": 0.041,
+        "shared_hit": 2173,
+        "shared_read": 0,
+        "rows_removed": 0,
+        "indexes": [
+          "idx_bench_price_gist"
+        ],
+        "runs": 7
+      },
+      "plain_rls": {
+        "timed_out": false,
+        "median_ms": 9.001,
+        "planning_ms": 0.032,
+        "shared_hit": 4244,
+        "shared_read": 0,
+        "rows_removed": 347,
+        "indexes": [
+          "idx_bench_price_btree"
+        ],
+        "runs": 7
+      },
+      "paper2_pg16": {
+        "a_ms": 24.0,
+        "a_rows": 367,
+        "b_ms": 38.9,
+        "b_rows": 20040
+      }
+    }
+  ],
+  "writes": {
+    "insert_1_product_ms": 2.99,
+    "insert_1000_products_ms": 3433.29,
+    "move_region_123_ms": 480.64,
+    "move_region_products": 2000,
+    "post_move_chain7_visible": 22000,
+    "paper2_pg16": {
+      "insert_1_no_proj_ms": 1.4,
+      "insert_1_3_proj_ms": 5.7,
+      "insert_1000_no_proj_ms": 211.8,
+      "insert_1000_3_proj_ms": 635.6,
+      "move_region_no_proj_ms": 5.2,
+      "move_region_3_proj_ms": 501.0
+    }
+  }
+}

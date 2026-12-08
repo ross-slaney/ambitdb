@@ -1,0 +1,15 @@
+AmbitDB
+Copyright (c) 2026 Genius Technology, Inc.
+
+This repository uses a split license model:
+
+1. Server Engine & Distribution (`pg_ambit/`, `docker/`, `Dockerfile`, `benchmarks/`, and root files):
+   Licensed under the GNU Affero General Public License, Version 3.0 (`AGPL-3.0-only`).
+   See the `LICENSE` file in the repository root for the full license text.
+
+   Commercial licenses without AGPL-3.0 copyleft obligations are available from
+   Genius Technology, Inc. Contact: me@rossslaney.com
+
+2. Client SDKs & Examples (`sdks/`, `examples/`):
+   Licensed under the Apache License, Version 2.0 (`Apache-2.0`).
+   See `sdks/LICENSE` and `examples/LICENSE` for the full license text.

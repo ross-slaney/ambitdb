@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build AmbitDB Docker image
+        run: docker build -t ambitdb:ci .
+
+      - name: Run pg_ambit C extension + PostgREST test suite (Tests 0-6)
+        run: AMBIT_IMAGE=ambitdb:ci bash pg_ambit/tests/run_tests.sh
+
+      - name: Start AmbitDB container for SDK and example integration tests
+        run: |
+          docker run -d --name ambitdb-ci \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -p 5432:5432 \
+            --shm-size=1g \
+            ambitdb:ci
+          READY=0
+          for _ in $(seq 1 60); do
+            if docker exec ambitdb-ci psql -h localhost -U postgres -tAc \
+              "SELECT 1 FROM pg_database WHERE datname = 'ambit_template' AND datistemplate;" 2>/dev/null | grep -qx 1; then
+              READY=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: Timed out waiting for AmbitDB container (ambit_template not ready)." >&2
+            docker logs ambitdb-ci >&2 || true
+            exit 1
+          fi
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Pack AmbitDb.EntityFrameworkCore and run SDK & Retail tests
+        env:
+          CI: "true"
+          AMBIT_PG_HOST: localhost
+          AMBIT_PG_PORT: "5432"
+        run: |
+          set -euo pipefail
+          dotnet pack sdks/dotnet/AmbitDb.EntityFrameworkCore/AmbitDb.EntityFrameworkCore.csproj -c Release -o /tmp/ambit-nupkg
+
+          SDK_OUT="$(mktemp)"
+          dotnet test --project sdks/dotnet/AmbitDb.EntityFrameworkCore.Tests/AmbitDb.EntityFrameworkCore.Tests.csproj | tee "$SDK_OUT"
+          if grep -Eq "skipped:\s*[1-9]" "$SDK_OUT"; then
+            echo "ERROR: AmbitDb.EntityFrameworkCore.Tests had skipped tests in CI!" >&2
+            exit 1
+          fi
+
+          RETAIL_OUT="$(mktemp)"
+          dotnet test --project examples/retail-dotnet/Retail.Tests/Retail.Tests.csproj | tee "$RETAIL_OUT"
+          if grep -Eq "skipped:\s*[1-9]" "$RETAIL_OUT"; then
+            echo "ERROR: Retail.Tests had skipped tests in CI!" >&2
+            exit 1
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run FastAPI + React pytest integration suite
+        working-directory: examples/fastapi-react/backend
+        run: |
+          pip install -r requirements.txt
+          ADMIN_SERVER_URL="postgresql://postgres@localhost:5432/postgres" pytest -v
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build FastAPI + React frontend
+        working-directory: examples/fastapi-react/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build and test todo-react (PostgREST + OIDC E2E & attacker suite)
+        working-directory: examples/todo-react
+        env:
+          AMBIT_IMAGE: ambitdb:ci
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          npm run test:e2e
+
+      - name: Stop AmbitDB containers
+        if: always()
+        run: docker rm -f ambitdb-ci >/dev/null 2>&1 || true

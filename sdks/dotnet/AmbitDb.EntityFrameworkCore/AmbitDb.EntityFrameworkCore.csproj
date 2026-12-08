@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PackageId>AmbitDb.EntityFrameworkCore</PackageId>
+    <Version>0.3.0</Version>
+    <Authors>Ross Slaney</Authors>
+    <Company>Genius Technology, Inc.</Company>
+    <Copyright>Copyright (c) 2026 Genius Technology, Inc.</Copyright>
+    <Description>Entity Framework Core integration for AmbitDB (pg_ambit) with per-transaction principal binding, DI/pool safety, runtime actions &amp; permission checks, keyset &amp; GiST pagination, EF migrations, and catalog admin client.</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/ross-slaney/ambitdb</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageProjectUrl>https://github.com/ross-slaney/ambitdb</PackageProjectUrl>
+    <PackageTags>postgresql;ambitdb;efcore;rls;authorization;fga</PackageTags>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="AmbitDb.EntityFrameworkCore.Tests" />
+  </ItemGroup>
+
+</Project>
