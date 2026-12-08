@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AuthUser, completeCallbackIfPresent, OIDC_ISSUER, userManager } from "./auth";
-import { CapabilityMap, db, ListMember, REST_URL, Tenant, TenantMember, TodoItem, TodoList } from "./db";
+import { CapabilityMap, db, DirectoryMember, ListMember, Org, RestError, REST_URL, TodoItem, TodoList } from "./db";
 
-const LIST_PERMS = ["list.share", "list.delete", "list.update", "item.create", "item.update"];
+const LIST_PERMS = ["list.share", "list.delete", "list.update", "item.create", "item.complete", "item.delete"];
 
 export function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [tenants, setTenants] = useState<Tenant[]>([]);
-  const [activeTenant, setActiveTenant] = useState<Tenant | null>(null);
-  const [teammates, setTeammates] = useState<TenantMember[]>([]);
-  const [lists, setLists] = useState<TodoList[]>([]);
+  const [orgs, setOrgs] = useState<Org[]>([]);
+  const [activeOrg, setActiveOrg] = useState<Org | null>(null);
+  const [teammates, setTeammates] = useState<DirectoryMember[]>([]);
+  const [allLists, setAllLists] = useState<TodoList[]>([]);
   const [caps, setCaps] = useState<CapabilityMap>({});
   const [activeList, setActiveList] = useState<TodoList | null>(null);
   const [items, setItems] = useState<TodoItem[]>([]);
@@ -25,6 +25,10 @@ export function App() {
     try {
       await fn();
     } catch (err) {
+      if (err instanceof RestError && err.status === 401 && err.code.startsWith("PGRST3")) {
+        await userManager.removeUser();
+        setUser(null);
+      }
       setError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -48,18 +52,21 @@ export function App() {
     return m ? `${m.display_name} (${m.email})` : userId;
   };
 
-  const loadTenants = useCallback(async (t: string) => {
-    const rows = await db.tenants(t);
-    setTenants(rows);
-    setActiveTenant((prev) => rows.find((x) => x.id === prev?.id) ?? rows[0] ?? null);
+  const lists = useMemo(
+    () => (activeOrg ? allLists.filter((l) => l.org_resource_id === activeOrg.resource_id) : allLists),
+    [allLists, activeOrg]
+  );
+
+  const loadWorkspace = useCallback(async (t: string) => {
+    const [orgRows, listRows] = await Promise.all([db.orgs(t), db.lists(t)]);
+    setOrgs(orgRows);
+    setAllLists(listRows);
+    setCaps(await db.capabilities(t, LIST_PERMS, listRows.map((l) => l.resource_id)));
+    setActiveOrg((prev) => orgRows.find((x) => x.resource_id === prev?.resource_id) ?? orgRows[0] ?? null);
   }, []);
 
-  const loadTenantData = useCallback(async (t: string, tenantId: number) => {
-    const [listRows, memberRows] = await Promise.all([db.lists(t, tenantId), db.teammates(t, tenantId)]);
-    setLists(listRows);
-    setTeammates(memberRows);
-    setCaps(await db.capabilities(t, LIST_PERMS, listRows.map((l) => l.resource_id)));
-    setActiveList((prev) => listRows.find((l) => l.id === prev?.id) ?? listRows[0] ?? null);
+  const loadOrgDirectory = useCallback(async (t: string, orgResourceId: string) => {
+    setTeammates(await db.teammates(t, orgResourceId));
   }, []);
 
   const loadListDetail = useCallback(async (t: string, list: TodoList) => {
@@ -72,12 +79,17 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (token) void run(() => loadTenants(token));
-  }, [token, loadTenants]);
+    if (token) void run(() => loadWorkspace(token));
+  }, [token, loadWorkspace]);
 
   useEffect(() => {
-    if (token && activeTenant) void run(() => loadTenantData(token, activeTenant.id));
-  }, [token, activeTenant, loadTenantData]);
+    if (token && activeOrg) void run(() => loadOrgDirectory(token, activeOrg.resource_id));
+    else setTeammates([]);
+  }, [token, activeOrg, loadOrgDirectory]);
+
+  useEffect(() => {
+    setActiveList((prev) => lists.find((l) => l.id === prev?.id) ?? lists[0] ?? null);
+  }, [lists]);
 
   useEffect(() => {
     if (token && activeList) void run(() => loadListDetail(token, activeList));
@@ -91,10 +103,11 @@ export function App() {
     return (
       <main className="login-shell">
         <div className="card login-card">
-          <h1>AmbitDB Multi-Tenant To-Do</h1>
+          <h1>AmbitDB To-Do</h1>
           <p className="muted">
-            Static React + <code>oidc-client-ts</code> + stock PostgREST. Zero backend code — tenant isolation,
-            teammate sharing, and <code>action_only</code> completion all run inside PostgreSQL.
+            Static React + <code>oidc-client-ts</code> + stock PostgREST. Zero backend code and zero{" "}
+            <code>tenant_id</code> columns — the <code>org → list → item</code> resource tree enforces isolation,
+            teammate sharing, and <code>action_only</code> completion inside PostgreSQL.
           </p>
           {error && <div className="alert">{error}</div>}
           <button className="primary" onClick={() => void run(() => userManager.signinRedirect())}>
@@ -117,17 +130,17 @@ export function App() {
     <div className="shell">
       <header className="topbar">
         <div>
-          <strong>AmbitDB Multi-Tenant To-Do</strong>
+          <strong>AmbitDB To-Do</strong>
           <span className="badge">{displayName}</span>
         </div>
         <div className="row">
-          {tenants.map((t) => (
+          {orgs.map((o) => (
             <button
-              key={t.id}
-              className={activeTenant?.id === t.id ? "tab active" : "tab"}
-              onClick={() => setActiveTenant(t)}
+              key={o.resource_id}
+              className={activeOrg?.resource_id === o.resource_id ? "tab active" : "tab"}
+              onClick={() => setActiveOrg(o)}
             >
-              {t.name}
+              {o.name}
             </button>
           ))}
           <button onClick={() => void userManager.removeUser().then(() => setUser(null))}>Sign out</button>
@@ -138,17 +151,17 @@ export function App() {
 
       <div className="grid">
         <aside className="card">
-          <h2>Lists {activeTenant ? `— ${activeTenant.name}` : ""}</h2>
-          {activeTenant && (
+          <h2>Lists {activeOrg ? `— ${activeOrg.name}` : ""}</h2>
+          {activeOrg && (
             <form
               className="row"
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!newListTitle.trim()) return;
                 void run(async () => {
-                  const [created] = await db.createList(token, activeTenant.id, newListTitle.trim());
+                  const created = await db.createList(token, activeOrg.resource_id, newListTitle.trim());
                   setNewListTitle("");
-                  await loadTenantData(token, activeTenant.id);
+                  await loadWorkspace(token);
                   if (created) setActiveList(created);
                 });
               }}
@@ -170,7 +183,7 @@ export function App() {
                     onClick={() =>
                       void run(async () => {
                         await db.deleteList(token, l.id);
-                        if (activeTenant) await loadTenantData(token, activeTenant.id);
+                        await loadWorkspace(token);
                       })
                     }
                   >
@@ -179,7 +192,7 @@ export function App() {
                 )}
               </li>
             ))}
-            {lists.length === 0 && <li className="muted">No visible lists in this tenant yet.</li>}
+            {lists.length === 0 && <li className="muted">No visible lists in this organization yet.</li>}
           </ul>
         </aside>
 
@@ -191,7 +204,7 @@ export function App() {
               <div className="row between">
                 <div>
                   <h2>{activeList.title}</h2>
-                  <small className="muted">{activeTenant?.name}</small>
+                  <small className="muted">{activeOrg?.name}</small>
                 </div>
                 <span className="badge">
                   {can("list.share", activeList.resource_id)
@@ -227,7 +240,7 @@ export function App() {
                       <input
                         type="checkbox"
                         checked={item.completed}
-                        disabled={!can("item.update", activeList.resource_id)}
+                        disabled={!can("item.complete", activeList.resource_id)}
                         onChange={() =>
                           void run(async () => {
                             await db.runAction(token, item.completed ? "item.reopen" : "item.complete", {
@@ -240,7 +253,7 @@ export function App() {
                       <span className={item.completed ? "done" : ""}>{item.title}</span>
                       {item.completed_by && <small className="muted">done by {formatUser(item.completed_by)}</small>}
                     </label>
-                    {can("item.update", activeList.resource_id) && (
+                    {can("item.delete", activeList.resource_id) && (
                       <button
                         className="ghost"
                         onClick={() =>

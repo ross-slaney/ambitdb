@@ -16,7 +16,7 @@ services:
       timeout: 5s
       retries: 20
 
-  # Local Dev OIDC Stub (OAuth 2.1 + PKCE + id_token + JWKS).
+  # Local Dev OIDC Stub (OAuth 2.1 + PKCE + id_token + /userinfo + JWKS).
   # In production, deploy static files pointed at AmbitDB Cloud OIDC (or Clerk/Auth0/Entra/SqlOS).
   oidc:
     build:

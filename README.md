@@ -45,6 +45,7 @@ The GiST price index takes **193.8 MB** on disk (compared to 706 MB for a 6-mill
 - `sdks/dotnet/AmbitDb.EntityFrameworkCore/` contains a thin .NET 10 EF Core package providing `UseAmbitDb(...)` interceptors, `ToAmbitPageAsync(...)` keyset GiST pagination, and `AmbitDbAdmin` catalog helpers. Packages publish to GitHub Packages (`https://nuget.pkg.github.com/ross-slaney/index.json`).
 - `examples/retail-dotnet/` contains a .NET 10 Minimal API (`Retail.Api`) and MSTest 4 security test suite (`Retail.Tests`) covering the 6-level retail hierarchy.
 - `examples/fastapi-react/` contains a Python FastAPI and React example using plain `psycopg` (psycopg3) with no custom Python SDK.
+- `examples/todo-react/` (standalone mirror: [`ross-slaney/ambitdb-postgrest-todo`](https://github.com/ross-slaney/ambitdb-postgrest-todo)) contains a zero-backend React + stock PostgREST + OIDC (`oidc-client-ts`) to-do app organized strictly by the `org → list → item` resource tree in `ambit.resources` with zero shadow org/tenant tables and zero `tenant_id` columns.
 - `benchmarks/` contains the 1,000,000-product benchmark script (`run.sh`, `benchmark.py`) and recorded results (`RESULTS.md`, `results.json`).
 
 ## Running all tests
@@ -62,6 +63,9 @@ dotnet test --project examples/retail-dotnet/Retail.Tests/Retail.Tests.csproj
 
 # 4. Run FastAPI pytest integration tests
 cd examples/fastapi-react/backend && pytest -v
+
+# 5. Run PostgREST + OIDC E2E security suite
+cd examples/todo-react && npm ci && npm run build && AMBIT_IMAGE=ambitdb:dev npm run test:e2e
 ```
 
 ## License

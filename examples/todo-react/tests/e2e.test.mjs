@@ -1,5 +1,6 @@
-// Automated multi-tenant E2E test against real ghcr.io/ross-slaney/ambitdb:0.4.0
+// Automated E2E + adversarial security suite against real ghcr.io/ross-slaney/ambitdb:0.4.0
 // + stock postgrest/postgrest:v12.2.8 + OIDC PKCE (matching oidc-client-ts flow).
+// Verifies the org -> list -> item resource tree with ZERO shadow org/tenant tables and ZERO tenant_id columns.
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -14,9 +15,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const AMBITDB_IMAGE = process.env.AMBITDB_IMAGE || process.env.AMBIT_IMAGE || "ghcr.io/ross-slaney/ambitdb:0.4.0";
 const PGRST_IMAGE = process.env.POSTGREST_IMAGE || "postgrest/postgrest:v12.2.8";
 const SUFFIX = crypto.randomBytes(4).toString("hex");
-const NET = `ambit-mt-todo-net-${SUFFIX}`;
-const DB_CTR = `ambit-mt-todo-db-${SUFFIX}`;
-const PGRST_CTR = `ambit-mt-todo-pgrst-${SUFFIX}`;
+const NET = `ambit-todo-net-${SUFFIX}`;
+const DB_CTR = `ambit-todo-db-${SUFFIX}`;
+const PGRST_CTR = `ambit-todo-pgrst-${SUFFIX}`;
 
 function docker(...args) {
   return execFileSync("docker", args, { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }).trim();
@@ -72,7 +73,6 @@ async function pkceLogin(oidcUrl, userKey) {
   });
   assert.equal(tokRes.status, 200);
   const tokens = await tokRes.json();
-  // Verify standard OIDC id_token (required by oidc-client-ts) carries matching nonce + client_id aud
   assert.ok(tokens.id_token, "Expected OIDC id_token for oidc-client-ts");
   const idClaims = JSON.parse(Buffer.from(tokens.id_token.split(".")[1], "base64url").toString("utf8"));
   assert.equal(idClaims.nonce, nonce);
@@ -90,8 +90,8 @@ async function rest(baseUrl, token, reqPath, init = {}) {
   return { status: res.status, body };
 }
 
-test("Multi-tenant PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ambit-mt-todo-"));
+test("Resource-tree PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ambit-todo-"));
   const jwksPath = path.join(tmpDir, "jwks.json");
   const oidc = createDevOidcServer({ defaultAudience: "ambitdb:db:local", jwksOutputPath: jwksPath });
   const addr = await oidc.listen(0, "127.0.0.1");
@@ -119,9 +119,20 @@ test("Multi-tenant PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
   );
 
   await waitFor(() => {
-    docker("exec", DB_CTR, "psql", "-U", "postgres", "-d", "ambit_todos", "-c", "SELECT 1 FROM public.tenant_members LIMIT 1");
+    docker("exec", DB_CTR, "psql", "-U", "postgres", "-d", "ambit_todos", "-c", "SELECT 1 FROM public.org_directory LIMIT 1");
     return true;
   }, "AmbitDB schema + seed");
+
+  // Re-apply schema.sql and local/seed.sql to prove 100% idempotency
+  docker("exec", DB_CTR, "psql", "-U", "postgres", "-d", "ambit_todos", "-v", "ON_ERROR_STOP=1", "-f", "/docker-entrypoint-initdb.d/020-schema.sql");
+  docker("exec", DB_CTR, "psql", "-U", "postgres", "-d", "ambit_todos", "-v", "ON_ERROR_STOP=1", "-f", "/docker-entrypoint-initdb.d/030-seed.sql");
+
+  // Assert zero tenant_id / org_id columns exist anywhere in public
+  const badCols = docker(
+    "exec", DB_CTR, "psql", "-U", "postgres", "-d", "ambit_todos", "-tAc",
+    "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND column_name IN ('tenant_id', 'org_id')"
+  );
+  assert.equal(badCols, "0", "Schema must not contain tenant_id or org_id columns");
 
   docker(
     "run", "-d", "--name", PGRST_CTR, "--network", NET,
@@ -141,7 +152,7 @@ test("Multi-tenant PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
   restUrl = `http://127.0.0.1:${portLine.split(":").pop().trim()}`;
 
   await waitFor(async () => {
-    const r = await fetch(`${restUrl}/tenants`);
+    const r = await fetch(`${restUrl}/lists`);
     return r.status === 401 || r.status === 403;
   }, "PostgREST ready");
 
@@ -150,73 +161,102 @@ test("Multi-tenant PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
   const carol = await pkceLogin(oidcUrl, "carol");
   const mallory = await pkceLogin(oidcUrl, "mallory");
 
-  // 1. Anonymous fails closed (401/403) on tables and generic /rpc/can_batch (even empty arrays)
-  assert.ok([401, 403].includes((await rest(restUrl, null, "/tenants")).status));
-  assert.ok([401, 403].includes((await rest(restUrl, null, "/tenant_members")).status));
+  // 1. Anonymous fails closed (401/403) on views, tables, helpers, and generic /rpc/can_batch
+  assert.ok([401, 403].includes((await rest(restUrl, null, "/orgs")).status));
+  assert.ok([401, 403].includes((await rest(restUrl, null, "/lists")).status));
+  assert.ok([401, 403].includes((await rest(restUrl, null, "/org_directory")).status));
+  assert.ok([401, 403].includes((await rest(restUrl, null, "/rpc/org_of_list", {
+    method: "POST",
+    body: JSON.stringify({ p_list_resource_id: "list:acme_launch" }),
+  })).status));
   const anonBatch = await rest(restUrl, null, "/rpc/can_batch", {
     method: "POST",
     body: JSON.stringify({ permissions: [], resource_ids: [] }),
   });
   assert.ok([401, 403].includes(anonBatch.status), `Anon /rpc/can_batch must fail closed, got ${anonBatch.status}`);
 
-  // 2. Strict multi-tenant isolation across tenants, teammate directory, lists, and items
-  const aliceTenants = await rest(restUrl, alice, "/tenants?order=id.asc");
-  assert.deepEqual(aliceTenants.body.map((x) => x.resource_id), ["tenant:acme"]);
-  const acmeId = aliceTenants.body[0].id;
+  // 2. Strict resource-tree isolation across orgs view, directory, lists, and items
+  const aliceOrgs = await rest(restUrl, alice, "/orgs?order=name.asc");
+  assert.equal(aliceOrgs.status, 200);
+  assert.deepEqual(aliceOrgs.body.map((x) => x.resource_id), ["org:acme"]);
 
-  const malloryTenants = await rest(restUrl, mallory, "/tenants?order=id.asc");
-  assert.deepEqual(malloryTenants.body.map((x) => x.resource_id), ["tenant:globex"]);
-  const globexId = malloryTenants.body[0].id;
+  const malloryOrgs = await rest(restUrl, mallory, "/orgs?order=name.asc");
+  assert.equal(malloryOrgs.status, 200);
+  assert.deepEqual(malloryOrgs.body.map((x) => x.resource_id), ["org:globex"]);
 
-  // Teammate directory only returns same-tenant users
-  const aliceTeammates = await rest(restUrl, alice, `/tenant_members?tenant_id=eq.${acmeId}&order=email.asc`);
+  // Directory returns only same-org teammates
+  const aliceTeammates = await rest(restUrl, alice, "/org_directory?resource_id=eq.org:acme&order=email.asc");
   assert.deepEqual(aliceTeammates.body.map((x) => x.email), ["alice@acme.local", "bob@acme.local", "carol@acme.local"]);
-  const malloryTeammates = await rest(restUrl, mallory, "/tenant_members?order=email.asc");
+  const malloryTeammates = await rest(restUrl, mallory, "/org_directory?order=email.asc");
   assert.deepEqual(malloryTeammates.body.map((x) => x.email), ["mallory@globex.local"]);
 
-  const acmeList = (await rest(restUrl, alice, "/todo_lists?order=id.asc")).body[0];
-  assert.equal(acmeList.resource_id, "todo_list:acme_launch");
-  assert.deepEqual((await rest(restUrl, mallory, "/todo_lists")).body.map((x) => x.resource_id), ["todo_list:globex_secret"]);
+  // Lists return computed org_resource_id straight from ambit.resources Euler intervals
+  const aliceLists = await rest(restUrl, alice, "/lists?select=*,org_resource_id&order=id.asc");
+  assert.equal(aliceLists.status, 200);
+  const acmeList = aliceLists.body[0];
+  assert.equal(acmeList.resource_id, "list:acme_launch");
+  assert.equal(acmeList.org_resource_id, "org:acme");
 
-  // Mallory cannot insert into Acme, complete Acme items, or share Acme lists
-  assert.ok([401, 403].includes((await rest(restUrl, mallory, "/todo_lists", { method: "POST", body: JSON.stringify({ tenant_id: acmeId, title: "Attack" }) })).status));
-  assert.ok([401, 403].includes((await rest(restUrl, mallory, "/rpc/run_action", { method: "POST", body: JSON.stringify({ action_key: "item.complete", payload: { resource_id: "todo_item:acme_1" } }) })).status));
+  const malloryLists = await rest(restUrl, mallory, "/lists?select=*,org_resource_id");
+  assert.deepEqual(malloryLists.body.map((x) => x.resource_id), ["list:globex_secret"]);
+  assert.equal(malloryLists.body[0].org_resource_id, "org:globex");
 
-  // Cross-tenant sharing guard (p_require_same_ancestor_type => 'tenant'):
-  // Even Alice (Acme Admin & list_owner) CANNOT share an Acme list with Mallory (Globex)!
-  const crossTenantShare = await rest(restUrl, alice, "/rpc/run_action", {
+  // Oracle probe on org_of_list for an invisible list must return null
+  const oracleProbe = await rest(restUrl, mallory, "/rpc/org_of_list", {
+    method: "POST",
+    body: JSON.stringify({ p_list_resource_id: "list:acme_launch" }),
+  });
+  assert.equal(oracleProbe.status, 200);
+  assert.equal(oracleProbe.body, null);
+
+  // Direct POST /lists without list.create action fails closed (with or without fabricated resource_id);
+  // invalid parent type (list under list) and cross-org list.create fail closed
+  assert.ok([401, 403].includes((await rest(restUrl, bob, "/lists", { method: "POST", body: JSON.stringify({ title: "Bypass" }) })).status));
+  assert.ok([401, 403].includes((await rest(restUrl, bob, "/lists", { method: "POST", body: JSON.stringify({ resource_id: "list:fake", title: "Bypass" }) })).status));
+  assert.ok([400, 401, 403].includes((await rest(restUrl, alice, "/rpc/run_action", {
+    method: "POST",
+    body: JSON.stringify({ action_key: "list.create", payload: { resource_id: acmeList.resource_id, title: "Nested under list" } }),
+  })).status));
+  assert.ok([401, 403].includes((await rest(restUrl, mallory, "/rpc/run_action", {
+    method: "POST",
+    body: JSON.stringify({ action_key: "list.create", payload: { resource_id: "org:acme", title: "Attack" } }),
+  })).status));
+  assert.ok([401, 403].includes((await rest(restUrl, mallory, "/rpc/run_action", {
+    method: "POST",
+    body: JSON.stringify({ action_key: "item.complete", payload: { resource_id: "item:acme_1" } }),
+  })).status));
+
+  // Cross-org sharing guard (p_require_same_ancestor_type => 'org'):
+  // Even Alice (Acme Admin & list_owner) CANNOT share an Acme list with Mallory (Globex)
+  const crossOrgShare = await rest(restUrl, alice, "/rpc/run_action", {
     method: "POST",
     body: JSON.stringify({
       action_key: "list.share",
       payload: { resource_id: acmeList.resource_id, principal_id: "user:mallory", role_key: "list_viewer" },
     }),
   });
-  assert.ok([401, 403].includes(crossTenantShare.status), `Cross-tenant share must be rejected by pg_ambit, got ${crossTenantShare.status}`);
+  assert.ok([401, 403].includes(crossOrgShare.status), `Cross-org share must be rejected by pg_ambit, got ${crossOrgShare.status}`);
 
-  // 3. Same-tenant private lists + tenant_admin inheritance + built-in created_by protection
-  assert.equal((await rest(restUrl, bob, "/todo_lists")).body.length, 0);
+  // 3. Same-org private lists created via list.create + org_admin inheritance + immutability
+  assert.equal((await rest(restUrl, bob, "/lists")).body.length, 0);
 
-  // Forging created_by on INSERT is rejected by pg_ambit's built-in p_created_by_column
-  const spoofList = await rest(restUrl, bob, "/todo_lists", {
+  const bobCreateRes = await rest(restUrl, bob, "/rpc/run_action", {
     method: "POST",
-    body: JSON.stringify({ tenant_id: acmeId, title: "Spoof", created_by: "user:alice" }),
+    body: JSON.stringify({ action_key: "list.create", payload: { resource_id: "org:acme", title: "Bob Sprint Tasks" } }),
   });
-  assert.ok([401, 403].includes(spoofList.status));
-
-  const bobList = (await rest(restUrl, bob, "/todo_lists", {
-    method: "POST",
-    body: JSON.stringify({ tenant_id: acmeId, title: "Bob Sprint Tasks" }),
-  })).body[0];
+  assert.equal(bobCreateRes.status, 200, `list.create failed: ${JSON.stringify(bobCreateRes.body)}`);
+  const bobList = bobCreateRes.body;
   assert.equal(bobList.created_by, "user:bob");
+  assert.equal(bobList.org_resource_id, "org:acme");
 
-  // Updating created_by or tenant_id is rejected (implicitly & explicitly immutable)
-  assert.ok([401, 403].includes((await rest(restUrl, bob, `/todo_lists?id=eq.${bobList.id}`, { method: "PATCH", body: JSON.stringify({ created_by: "user:alice" }) })).status));
-  assert.ok([401, 403].includes((await rest(restUrl, bob, `/todo_lists?id=eq.${bobList.id}`, { method: "PATCH", body: JSON.stringify({ tenant_id: globexId }) })).status));
+  // Mutating created_by or resource_id on PATCH is rejected
+  assert.ok([401, 403].includes((await rest(restUrl, bob, `/lists?id=eq.${bobList.id}`, { method: "PATCH", body: JSON.stringify({ created_by: "user:alice" }) })).status));
+  assert.ok([401, 403].includes((await rest(restUrl, bob, `/lists?id=eq.${bobList.id}`, { method: "PATCH", body: JSON.stringify({ resource_id: "list:hijack" }) })).status));
 
-  // Alice (Acme Admin) inherits visibility; Carol (Acme Member) & Mallory (Globex) do NOT
-  assert.equal((await rest(restUrl, alice, `/todo_lists?id=eq.${bobList.id}`)).body.length, 1);
-  assert.equal((await rest(restUrl, carol, `/todo_lists?id=eq.${bobList.id}`)).body.length, 0);
-  assert.equal((await rest(restUrl, mallory, `/todo_lists?id=eq.${bobList.id}`)).body.length, 0);
+  // Alice (Acme Admin) inherits visibility; Carol (Acme Member) & Mallory (Globex) see 0 rows
+  assert.equal((await rest(restUrl, alice, `/lists?id=eq.${bobList.id}`)).body.length, 1);
+  assert.equal((await rest(restUrl, carol, `/lists?id=eq.${bobList.id}`)).body.length, 0);
+  assert.equal((await rest(restUrl, mallory, `/lists?id=eq.${bobList.id}`)).body.length, 0);
 
   // 4. Share by teammate email (viewer -> editor), built-in /rpc/can_batch, and action_only completion
   const shareByEmail = await rest(restUrl, alice, "/rpc/run_action", {
@@ -228,7 +268,16 @@ test("Multi-tenant PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
   });
   assert.equal(shareByEmail.status, 200);
 
-  // Generic /rpc/can_batch proves Bob has list.read=true, item.create=false, list.share=false
+  // Escalating grant role beyond p_allowed_grant_roles is rejected
+  const escalateRole = await rest(restUrl, alice, "/rpc/run_action", {
+    method: "POST",
+    body: JSON.stringify({
+      action_key: "list.share",
+      payload: { resource_id: acmeList.resource_id, email: "bob@acme.local", role_key: "list_owner" },
+    }),
+  });
+  assert.ok([401, 403].includes(escalateRole.status));
+
   const bobCaps = await rest(restUrl, bob, "/rpc/can_batch", {
     method: "POST",
     body: JSON.stringify({ permissions: ["list.read", "item.create", "list.share"], resource_ids: [acmeList.resource_id] }),
@@ -238,20 +287,30 @@ test("Multi-tenant PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
   assert.deepEqual(capLookup, { "list.read": true, "item.create": false, "list.share": false });
 
   // Viewer cannot add items; upgrade to list_editor by email
-  assert.ok([401, 403].includes((await rest(restUrl, bob, "/todo_items", { method: "POST", body: JSON.stringify({ list_id: acmeList.id, title: "Nope" }) })).status));
+  assert.ok([401, 403].includes((await rest(restUrl, bob, "/items", { method: "POST", body: JSON.stringify({ list_id: acmeList.id, title: "Nope" }) })).status));
   assert.equal((await rest(restUrl, alice, "/rpc/run_action", {
     method: "POST",
     body: JSON.stringify({ action_key: "list.share", payload: { resource_id: acmeList.resource_id, email: "bob@acme.local", role_key: "list_editor" } }),
   })).status, 200);
 
-  const newItem = (await rest(restUrl, bob, "/todo_items", {
+  // Forging created_by or setting action_only completed=true on POST /items is rejected
+  assert.ok([401, 403].includes((await rest(restUrl, bob, "/items", {
     method: "POST",
-    body: JSON.stringify({ list_id: acmeList.id, title: "Test 0.4.0 ergonomics" }),
+    body: JSON.stringify({ list_id: acmeList.id, title: "Spoof", created_by: "user:alice" }),
+  })).status));
+  assert.ok([401, 403].includes((await rest(restUrl, bob, "/items", {
+    method: "POST",
+    body: JSON.stringify({ list_id: acmeList.id, title: "Bypass", completed: true }),
+  })).status));
+
+  const newItem = (await rest(restUrl, bob, "/items", {
+    method: "POST",
+    body: JSON.stringify({ list_id: acmeList.id, title: "Test resource-tree item" }),
   })).body[0];
   assert.equal(newItem.created_by, "user:bob");
 
   // Direct PATCH on action_only column `completed` is rejected; item.complete succeeds
-  assert.ok([401, 403].includes((await rest(restUrl, bob, `/todo_items?id=eq.${newItem.id}`, { method: "PATCH", body: JSON.stringify({ completed: true }) })).status));
+  assert.ok([401, 403].includes((await rest(restUrl, bob, `/items?id=eq.${newItem.id}`, { method: "PATCH", body: JSON.stringify({ completed: true }) })).status));
   const completed = await rest(restUrl, bob, "/rpc/run_action", {
     method: "POST",
     body: JSON.stringify({ action_key: "item.complete", payload: { resource_id: newItem.resource_id } }),
@@ -260,8 +319,15 @@ test("Multi-tenant PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
   assert.equal(completed.body.completed, true);
   assert.equal(completed.body.completed_by, "user:bob");
 
+  // Revoke Bob's access and verify immediate loss of visibility
+  assert.equal((await rest(restUrl, alice, "/rpc/run_action", {
+    method: "POST",
+    body: JSON.stringify({ action_key: "list.unshare", payload: { resource_id: acmeList.resource_id, principal_id: "user:bob" } }),
+  })).status, 200);
+  assert.equal((await rest(restUrl, bob, `/lists?id=eq.${acmeList.id}`)).body.length, 0);
+
   // 5. Leaf-to-root cascade delete cleans up ambit.resources atomically
-  assert.ok([200, 204].includes((await rest(restUrl, bob, `/todo_lists?id=eq.${bobList.id}`, { method: "DELETE" })).status));
+  assert.ok([200, 204].includes((await rest(restUrl, bob, `/lists?id=eq.${bobList.id}`, { method: "DELETE" })).status));
   const rem = docker("exec", DB_CTR, "psql", "-U", "postgres", "-d", "ambit_todos", "-tAc",
     `SELECT count(*) FROM ambit.resources WHERE id = '${bobList.resource_id}'`);
   assert.equal(rem, "0");

@@ -14,7 +14,12 @@ const USERS = {
 };
 
 const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
-const esc = (s) => String(s ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+const esc = (s) =>
+  String(s ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
 
 function cors(res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -84,10 +89,17 @@ export function createDevOidcServer(options = {}) {
     if (req.method === "GET" && url.pathname === "/authorize") {
       const p = Object.fromEntries(url.searchParams.entries());
       const buttons = Object.entries(USERS)
-        .map(([k, u]) => `<button name="user" value="${k}" style="padding:10px 14px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;cursor:pointer;text-align:left"><strong>${esc(u.name)}</strong><br><small style="color:#64748b">${esc(u.email)} · ${esc(u.sub)}</small></button>`)
+        .map(
+          ([k, u]) =>
+            `<button name="user" value="${k}" style="padding:10px 14px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;cursor:pointer;text-align:left"><strong>${esc(u.name)}</strong><br><small style="color:#64748b">${esc(u.email)} · ${esc(u.sub)}</small></button>`
+        )
         .join("");
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(`<!doctype html><body style="font-family:system-ui;display:grid;place-items:center;min-height:100vh;background:#f8fafc"><form method="POST" action="/authorize" style="background:#fff;padding:24px;border-radius:12px;border:1px solid #e2e8f0;max-width:440px;width:100%;display:grid;gap:10px"><h2 style="margin:0">Local Dev OIDC Stub</h2><p style="margin:0;color:#64748b;font-size:14px">Pick a tenant user to mint a real RS256 OAuth 2.1 + PKCE token:</p>${["client_id", "redirect_uri", "state", "nonce", "code_challenge", "audience"].map((k) => `<input type="hidden" name="${k}" value="${esc(p[k] || "")}"/>`).join("")}${buttons}</form></body>`);
+      res.end(
+        `<!doctype html><body style="font-family:system-ui;display:grid;place-items:center;min-height:100vh;background:#f8fafc"><form method="POST" action="/authorize" style="background:#fff;padding:24px;border-radius:12px;border:1px solid #e2e8f0;max-width:440px;width:100%;display:grid;gap:10px"><h2 style="margin:0">Local Dev OIDC Stub</h2><p style="margin:0;color:#64748b;font-size:14px">Pick an organization user to mint a real RS256 OAuth 2.1 + PKCE token:</p>${["client_id", "redirect_uri", "state", "nonce", "code_challenge", "audience"]
+          .map((k) => `<input type="hidden" name="${k}" value="${esc(p[k] || "")}"/>`)
+          .join("")}${buttons}</form></body>`
+      );
       return;
     }
 
