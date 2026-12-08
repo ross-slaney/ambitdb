@@ -9,7 +9,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build/pg_ambit
-COPY pg_ambit/Makefile pg_ambit/pg_ambit.control pg_ambit/pg_ambit--1.0.sql pg_ambit/pg_ambit--1.1.sql pg_ambit/pg_ambit--1.0--1.1.sql ./
+COPY pg_ambit/Makefile pg_ambit/pg_ambit.control pg_ambit/pg_ambit--1.0.sql pg_ambit/pg_ambit--1.1.sql pg_ambit/pg_ambit--1.2.sql pg_ambit/pg_ambit--1.0--1.1.sql pg_ambit/pg_ambit--1.1--1.2.sql ./
 COPY pg_ambit/src ./src
 
 RUN make clean && make -j"$(nproc)" && make install
@@ -25,7 +25,9 @@ COPY --from=builder /usr/lib/postgresql/17/lib/pg_ambit.so /usr/lib/postgresql/1
 COPY --from=builder /usr/share/postgresql/17/extension/pg_ambit.control /usr/share/postgresql/17/extension/pg_ambit.control
 COPY --from=builder /usr/share/postgresql/17/extension/pg_ambit--1.0.sql /usr/share/postgresql/17/extension/pg_ambit--1.0.sql
 COPY --from=builder /usr/share/postgresql/17/extension/pg_ambit--1.1.sql /usr/share/postgresql/17/extension/pg_ambit--1.1.sql
+COPY --from=builder /usr/share/postgresql/17/extension/pg_ambit--1.2.sql /usr/share/postgresql/17/extension/pg_ambit--1.2.sql
 COPY --from=builder /usr/share/postgresql/17/extension/pg_ambit--1.0--1.1.sql /usr/share/postgresql/17/extension/pg_ambit--1.0--1.1.sql
+COPY --from=builder /usr/share/postgresql/17/extension/pg_ambit--1.1--1.2.sql /usr/share/postgresql/17/extension/pg_ambit--1.1--1.2.sql
 
 # Ensure every initialized cluster preloads pg_ambit
 RUN echo "shared_preload_libraries = 'pg_ambit'" >> /usr/share/postgresql/17/postgresql.conf.sample

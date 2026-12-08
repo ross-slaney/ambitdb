@@ -8,8 +8,11 @@
 #include <math.h>
 #include "access/stratnum.h"
 #include "catalog/pg_type.h"
+#include "nodes/nodeFuncs.h"
 #include "port/pg_bitutils.h"
 #include "utils/array.h"
+#include "utils/selfuncs.h"
+#include "utils/sortsupport.h"
 
 PG_FUNCTION_INFO_V1(ambit_key_in);
 PG_FUNCTION_INFO_V1(ambit_key_out);
@@ -20,6 +23,7 @@ PG_FUNCTION_INFO_V1(ambit_pack_key);
 PG_FUNCTION_INFO_V1(ambit_auth_query);
 PG_FUNCTION_INFO_V1(ambit_key_matches_query);
 PG_FUNCTION_INFO_V1(ambit_key_distance_query);
+PG_FUNCTION_INFO_V1(ambit_key_matches_restrict);
 PG_FUNCTION_INFO_V1(ambit_gist_consistent);
 PG_FUNCTION_INFO_V1(ambit_gist_union);
 PG_FUNCTION_INFO_V1(ambit_gist_compress);
@@ -27,6 +31,7 @@ PG_FUNCTION_INFO_V1(ambit_gist_penalty);
 PG_FUNCTION_INFO_V1(ambit_gist_picksplit);
 PG_FUNCTION_INFO_V1(ambit_gist_same);
 PG_FUNCTION_INFO_V1(ambit_gist_distance);
+PG_FUNCTION_INFO_V1(ambit_gist_sortsupport);
 
 /* ============================================================================
  * SplitMix64 Ancestor Bloom Filter (4,096 bits, k = 3)
@@ -884,4 +889,136 @@ ambit_gist_distance(PG_FUNCTION_ARGS)
         /* Exact lower bound on all leaves in this subtree */
         PG_RETURN_FLOAT8(desc ? -in->max_sort : in->min_sort);
     }
+}
+
+/* ============================================================================
+ * GiST Sorted Build Support (FUNCTION 11: sortsupport)
+ *
+ * Orders leaf entries strictly by (sort_val, tie_key) so PostgreSQL builds
+ * the GiST tree bottom-up with ~90% page fill factor, zero sort-range overlap
+ * between sibling pages, and O(N log N) sequential bulk-load speed.
+ * ============================================================================ */
+static int
+ambit_gist_sortsupport_cmp(Datum a, Datum b, SortSupport ssup)
+{
+    AmbitKeyHeader *ha = (AmbitKeyHeader *) PG_DETOAST_DATUM(a);
+    AmbitKeyHeader *hb = (AmbitKeyHeader *) PG_DETOAST_DATUM(b);
+    double          sa, sb;
+    int64           ta, tb;
+    int             cmp;
+
+    if (ha->flags & AMBIT_KEY_LEAF)
+    {
+        sa = ((const AmbitKeyLeaf *) ha)->sort_val;
+        ta = ((const AmbitKeyLeaf *) ha)->tie_key;
+    }
+    else
+    {
+        sa = ((const AmbitKeyInternal *) ha)->min_sort;
+        ta = ((const AmbitKeyInternal *) ha)->min_tie;
+    }
+
+    if (hb->flags & AMBIT_KEY_LEAF)
+    {
+        sb = ((const AmbitKeyLeaf *) hb)->sort_val;
+        tb = ((const AmbitKeyLeaf *) hb)->tie_key;
+    }
+    else
+    {
+        sb = ((const AmbitKeyInternal *) hb)->min_sort;
+        tb = ((const AmbitKeyInternal *) hb)->min_tie;
+    }
+
+    cmp = ambit_cmp_keypair(sa, ta, sb, tb);
+
+    if ((Pointer) ha != DatumGetPointer(a))
+        pfree(ha);
+    if ((Pointer) hb != DatumGetPointer(b))
+        pfree(hb);
+
+    return cmp;
+}
+
+Datum
+ambit_gist_sortsupport(PG_FUNCTION_ARGS)
+{
+    SortSupport ssup = (SortSupport) PG_GETARG_POINTER(0);
+
+    ssup->comparator = ambit_gist_sortsupport_cmp;
+    ssup->ssup_extra = NULL;
+    PG_RETURN_VOID();
+}
+
+/* ============================================================================
+ * Planner Restriction Selectivity Estimator for public.@>(ambit_key, ambit_query)
+ *
+ * PostgreSQL's built-in contsel returns a hardcoded 0.001. On small tables
+ * (e.g. N=10,000) or larger page sizes (e.g. N=100,000, LIMIT 200), estimating
+ * N * 0.001 <= LIMIT tricks the planner into choosing a Bitmap Index Scan +
+ * Sort over streaming GiST kNN, materializing and RLS-checking every matching
+ * row. It also causes unnecessary BitmapAnd plans alongside selective equality
+ * B-tree filters (e.g. WHERE store_id = 5000).
+ *
+ * When the query operand is a Const AmbitQuery we inspect its authorization
+ * span; for the common STABLE ambit.auth_query(...) expression we return a
+ * conservative 0.25 so streaming GiST kNN beats Bitmap+Sort for bounded LIMIT
+ * queries while selective equality B-trees still win when applicable.
+ * ============================================================================ */
+Datum
+ambit_key_matches_restrict(PG_FUNCTION_ARGS)
+{
+    PlannerInfo     *root = (PlannerInfo *) PG_GETARG_POINTER(0);
+    /* Oid operator = PG_GETARG_OID(1); */
+    List            *args = (List *) PG_GETARG_POINTER(2);
+    int              varRelid = PG_GETARG_INT32(3);
+    VariableStatData vardata;
+    Node            *other;
+    bool             varonleft;
+    double           selec = 0.25;
+
+    if (get_restriction_variable(root, args, varRelid,
+                                 &vardata, &other, &varonleft))
+    {
+        if (varonleft && IsA(other, Const))
+        {
+            Const *con = (Const *) other;
+            if (con->constisnull)
+            {
+                selec = 0.0;
+            }
+            else
+            {
+                AmbitQuery *q = (AmbitQuery *) PG_DETOAST_DATUM(con->constvalue);
+                if (q->flags & AMBIT_QFLAG_IS_ADMIN)
+                {
+                    selec = 0.99;
+                }
+                else if (q->n_intervals == 0)
+                {
+                    selec = 0.0001;
+                }
+                else
+                {
+                    const AmbitInterval *ivs = ambit_query_intervals(q);
+                    double               covered = 0.0;
+                    uint32               i;
+
+                    for (i = 0; i < q->n_intervals; i++)
+                        covered += (double) (ivs[i].hi - ivs[i].lo + 1);
+
+                    selec = covered / (double) AMBIT_MAX_TIN;
+                    if (selec < 0.05)
+                        selec = 0.05;
+                    if (selec > 0.95)
+                        selec = 0.95;
+                }
+                if ((Pointer) q != DatumGetPointer(con->constvalue))
+                    pfree(q);
+            }
+        }
+        ReleaseVariableStats(vardata);
+    }
+
+    CLAMP_PROBABILITY(selec);
+    PG_RETURN_FLOAT8((float8) selec);
 }
