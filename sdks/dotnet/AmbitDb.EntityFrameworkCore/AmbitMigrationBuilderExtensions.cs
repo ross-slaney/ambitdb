@@ -41,7 +41,9 @@ public static partial class AmbitMigrationBuilderExtensions
         string? parentTable = null,
         string? creatorRoleKey = null,
         string? columnPoliciesJson = null,
-        string? ownerColumn = null)
+        string? ownerColumn = null,
+        string? createdByColumn = null,
+        bool grantDelegates = true)
     {
         ArgumentNullException.ThrowIfNull(migrationBuilder);
         ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
@@ -63,7 +65,9 @@ public static partial class AmbitMigrationBuilderExtensions
                 p_parent_table              => {(parentTable is null ? "NULL" : $"{QuoteLiteral(parentTable)}::regclass")},
                 p_column_policies           => {(string.IsNullOrWhiteSpace(columnPoliciesJson) ? "NULL" : $"{QuoteLiteral(columnPoliciesJson)}::jsonb")},
                 p_creator_role              => {QuoteNullableLiteral(creatorRoleKey)},
-                p_owner_column              => {QuoteNullableLiteral(ownerColumn)}
+                p_owner_column              => {QuoteNullableLiteral(ownerColumn)},
+                p_created_by_column         => {QuoteNullableLiteral(createdByColumn)},
+                p_grant_delegates           => {(grantDelegates ? "true" : "false")}
             );
             """;
 
@@ -96,6 +100,98 @@ public static partial class AmbitMigrationBuilderExtensions
             );
             """;
 
+        return migrationBuilder.Sql(sql);
+    }
+
+    public static OperationBuilder<SqlOperation> AmbitSetImmutableColumns(
+        this MigrationBuilder migrationBuilder,
+        string tableName,
+        IReadOnlyList<string> columns)
+    {
+        ArgumentNullException.ThrowIfNull(migrationBuilder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
+        ArgumentNullException.ThrowIfNull(columns);
+
+        var filtered = columns.Where(c => !string.IsNullOrWhiteSpace(c)).ToArray();
+        var sql = $"SELECT ambit.set_immutable_columns({QuoteLiteral(tableName)}::regclass, {QuoteNullableTextArray(filtered)});";
+        return migrationBuilder.Sql(sql);
+    }
+
+    public static OperationBuilder<SqlOperation> AmbitSetImmutableColumns(
+        this MigrationBuilder migrationBuilder,
+        string tableName,
+        params string[] columns)
+        => migrationBuilder.AmbitSetImmutableColumns(tableName, (IReadOnlyList<string>)columns);
+
+    public static OperationBuilder<SqlOperation> AmbitSetActionOnlyColumns(
+        this MigrationBuilder migrationBuilder,
+        string tableName,
+        IReadOnlyList<string> columns,
+        IReadOnlyList<string> actionKeys,
+        string? updatePermission = null)
+    {
+        ArgumentNullException.ThrowIfNull(migrationBuilder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
+        ArgumentNullException.ThrowIfNull(columns);
+        ArgumentNullException.ThrowIfNull(actionKeys);
+
+        var filteredCols = columns.Where(c => !string.IsNullOrWhiteSpace(c)).ToArray();
+        var filteredActions = actionKeys.Where(a => !string.IsNullOrWhiteSpace(a)).ToArray();
+        var sql = $"""
+            SELECT ambit.set_action_only_columns(
+                p_table             => {QuoteLiteral(tableName)}::regclass,
+                p_columns           => {QuoteNullableTextArray(filteredCols)},
+                p_action_keys       => {QuoteNullableTextArray(filteredActions)},
+                p_update_permission => {QuoteNullableLiteral(updatePermission)}
+            );
+            """;
+        return migrationBuilder.Sql(sql);
+    }
+
+    public static OperationBuilder<SqlOperation> AmbitEnablePostgRest(
+        this MigrationBuilder migrationBuilder,
+        string schema = "public")
+    {
+        ArgumentNullException.ThrowIfNull(migrationBuilder);
+        ValidateIdentifier(schema, nameof(schema));
+        if (string.Equals(schema, "ambit", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(schema, "ambit_sys", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(schema, "pg_catalog", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(schema, "information_schema", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException($"Cannot enable PostgREST wrappers in internal schema '{schema}'.", nameof(schema));
+        }
+
+        return migrationBuilder.Sql($"SELECT ambit.enable_postgrest({QuoteLiteral(schema)}::name);");
+    }
+
+    public static OperationBuilder<SqlOperation> AmbitDefineResourceType(
+        this MigrationBuilder migrationBuilder,
+        string typeKey,
+        IReadOnlyList<string>? allowedParents = null)
+    {
+        ArgumentNullException.ThrowIfNull(migrationBuilder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(typeKey);
+
+        var parentsSql = allowedParents is null || allowedParents.Count == 0
+            ? "'{}'::text[]"
+            : $"ARRAY[{string.Join(", ", allowedParents.Select(QuoteLiteral))}]::text[]";
+
+        return migrationBuilder.Sql($"SELECT ambit.define_resource_type({QuoteLiteral(typeKey)}, {parentsSql});");
+    }
+
+    public static OperationBuilder<SqlOperation> AmbitDefineRole(
+        this MigrationBuilder migrationBuilder,
+        string roleKey,
+        IReadOnlyList<string> permissionKeys,
+        string? displayName = null)
+    {
+        ArgumentNullException.ThrowIfNull(migrationBuilder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(roleKey);
+        ArgumentNullException.ThrowIfNull(permissionKeys);
+
+        var perms = permissionKeys.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.Ordinal).ToArray();
+        var sql = $"SELECT ambit.define_role({QuoteLiteral(roleKey)}, {QuoteNullableTextArray(perms)}, {QuoteNullableLiteral(displayName)});";
         return migrationBuilder.Sql(sql);
     }
 
@@ -209,12 +305,12 @@ public static partial class AmbitMigrationBuilderExtensions
             throw new ArgumentException("mode must be 'admin', 'direct', or 'delegate'.", nameof(mode));
 
         var sql = $"""
-            INSERT INTO ambit.db_roles (pg_role, mode, principal_id, allowed_scope_resource_id)
-            VALUES ({QuoteLiteral(roleName)}, {QuoteLiteral(mode)}, {QuoteNullableLiteral(principalId)}, {QuoteNullableLiteral(scopeResourceId)})
-            ON CONFLICT (pg_role) DO UPDATE
-            SET mode                      = EXCLUDED.mode,
-                principal_id              = EXCLUDED.principal_id,
-                allowed_scope_resource_id = EXCLUDED.allowed_scope_resource_id;
+            SELECT ambit.register_db_role(
+                p_pg_role                   => {QuoteLiteral(roleName)}::name,
+                p_mode                      => {QuoteLiteral(mode)},
+                p_principal_id              => {QuoteNullableLiteral(principalId)},
+                p_allowed_scope_resource_id => {QuoteNullableLiteral(scopeResourceId)}
+            );
             """;
 
         return migrationBuilder.Sql(sql);

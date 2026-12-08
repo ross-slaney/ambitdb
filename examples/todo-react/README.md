@@ -1,79 +1,84 @@
-# AmbitDB To-Do Lists (Stock PostgREST + Standard OIDC PKCE)
+# AmbitDB Multi-Tenant To-Do (Stock PostgREST + OIDC)
 
-A multi-user, shareable To-Do List application built with **zero app backend code** and **zero custom browser SDK**:
+A minimal, multi-tenant React to-do app with **zero custom backend code** and **zero AmbitDB client SDKs**.
 
-- **Plain browser `fetch()`** calls stock, unmodified open-source [PostgREST](https://postgrest.org/) (`GET /todo_lists`, `POST /todo_lists`, `PATCH /todo_items?id=eq.X`, `DELETE /todo_lists?id=eq.X`, `POST /rpc/run_action`, `POST /rpc/list_capabilities`).
-- **Standard OAuth 2.1 + PKCE (S256)** (`src/lib/oidc.ts`) uses Web Crypto `SHA-256` and `/.well-known/openid-configuration` discovery to sign users in with any OIDC provider.
-- **`pg_ambit` inside PostgreSQL** binds the authenticated JWT `sub` via `ambit.postgrest_pre_request()` and enforces all row, column, verb, `action_only`, creator-ownership, and role-grant policies inside the database.
+- **Auth (who you are):** Standard OAuth 2.1 + PKCE via [`oidc-client-ts`](https://github.com/authts/oidc-client-ts) (`src/auth.ts`, ~20 lines) — works out of the box with **AmbitDB Cloud OIDC**, Clerk, Auth0, Entra ID, Keycloak, or the optional `local/dev-oidc` stub.
+- **HTTP API:** Stock, unmodified open-source **PostgREST** (`postgrest/postgrest:v12.2.8`) — hosted automatically for every database in AmbitDB Cloud, or run locally via `npm run dev:local`.
+- **Authorization (what you can see & do):** PostgreSQL + **`pg_ambit 0.4.0`** (`schema.sql`) enforcing multi-tenant isolation (`tenant` → `todo_list` → `todo_item`), teammate directory (`tenant_members`), `FORCE ROW LEVEL SECURITY`, built-in `created_by` anti-spoofing, same-tenant sharing guard, and `action_only` item completion — with **zero custom SQL triggers, zero custom RPC wrappers, and zero manual `GRANT`s**.
+- **Browser client:** Plain `fetch()` (`src/db.ts`) with `Authorization: Bearer <token>`.
+
+## Repository layout
+
+```text
+schema.sql        ← Paste into AmbitDB Cloud (entire multi-tenant schema & policies)
+.env.example      ← Copy 3 values from AmbitDB Cloud (REST URL, OIDC Issuer, Client ID)
+src/auth.ts       ← ~20 lines of standard oidc-client-ts config
+src/db.ts         ← Plain fetch() calls against stock PostgREST
+src/App.tsx       ← Multi-tenant React UI (tenant switcher, lists, items, share by email)
+local/            ← Optional self-hosted Docker Compose + local OIDC stub + seed data
+tests/            ← Automated multi-tenant E2E security suite
+```
 
 ---
 
-## Mode 1: Hosted AmbitDB Cloud (or Bring-Your-Own OIDC + PostgREST)
+## Option 1 — Deploy against AmbitDB Cloud (zero servers to run)
 
-`schema.sql` is 100% idempotent and contains no hardcoded PostgreSQL role names — it runs verbatim on Hosted AmbitDB Cloud databases (where `ambit_pgrst_*` has default privileges granted automatically).
+Every AmbitDB Cloud database automatically comes with a hosted stock PostgREST endpoint (`restUrl`) and an OIDC issuer (`oidcIssuerUrl`). You only deploy static files (Vercel, Cloudflare Pages, Netlify, S3, etc.).
 
-1. Apply [`schema.sql`](./schema.sql) to your Hosted AmbitDB database.
-2. Grant your users the `todo_user` role on resource `app:todos` in the AmbitDB dashboard (or via admin SQL).
-3. Copy `.env.example` to `.env` and configure your endpoints:
+> **How AmbitDB Cloud OIDC maps to app tenants:** In AmbitDB Cloud, **Organization Members** are end-user accounts you invite/provision for your app (via the dashboard, API, or MCP) — ideal for internal apps, B2B apps with invited users, and agent-built apps. Inside your database, the `tenants` table and `tenant:*` resource hierarchy isolate each customer's data. If you need public self-serve sign-up, swap `VITE_OIDC_ISSUER` and `VITE_OIDC_CLIENT_ID` to Clerk, Auth0, Entra ID, or self-hosted SqlOS with zero schema changes.
+
+1. **Create a database** in AmbitDB Cloud (dashboard or MCP `create_database`) and copy its `restUrl` and `oidcIssuerUrl`.
+2. **Apply [`schema.sql`](./schema.sql)** verbatim in the SQL editor (or MCP `apply_schema_sql`).
+3. **Register an App OAuth Client** on the database (dashboard **Apps & OIDC** tab or MCP `create_database_app`):
+   - Redirect URI: `https://<your-app-origin>/callback` (or `http://localhost:5173/callback` for local dev)
+   - Copy the generated `clientId`.
+4. **Create Organization Members** (dashboard **Members** tab or MCP `create_org_member`) and assign each member to a tenant in SQL:
+   ```sql
+   SELECT ambit.create_resource('tenant:acme', NULL, 'tenant', 'Acme Corp');
+   INSERT INTO public.tenants (resource_id, name) VALUES ('tenant:acme', 'Acme Corp');
+
+   -- Grant tenant_admin or tenant_member in the dashboard/MCP, then add directory entries for email sharing:
+   INSERT INTO public.tenant_members (tenant_id, resource_id, user_id, email, display_name)
+   SELECT id, 'tenant:acme', '<member-user-id>', 'alice@acme.com', 'Alice Chen'
+   FROM public.tenants WHERE resource_id = 'tenant:acme';
+   ```
+5. **Configure `.env`** (see [`.env.example`](./.env.example)):
+   ```env
+   VITE_REST_URL=https://<your-ambitdb-rest-host>/db/<your-database-id>
+   VITE_OIDC_ISSUER=https://<your-ambitdb-api-host>/sqlos/auth
+   VITE_OIDC_CLIENT_ID=<your-app-client-id>
+   ```
+6. **Build and deploy static files:**
+   ```bash
+   npm install && npm run build
+   # Upload ./dist to any static host, or test locally with `npm run dev`
+   ```
+
+---
+
+## Option 2 — Run locally (self-hosted Docker Compose)
+
+Starts `ghcr.io/ross-slaney/ambitdb:0.4.0`, stock `postgrest/postgrest:v12.2.8`, a local OIDC dev stub (`local/dev-oidc`), and Vite with two pre-seeded tenants (**Acme Corp** and **Globex Corp**):
 
 ```bash
-cp .env.example .env
+npm run dev:local
+# (equivalent to: docker compose -f local/docker-compose.yml up --build)
 ```
 
-```env
-VITE_REST_URL=https://ambitdb-rest.example.com/db/<databaseId>
-VITE_OIDC_ISSUER=https://ambitdb-api.example.com/sqlos/auth
-VITE_OIDC_CLIENT_ID=ambit_app_<your_client_id>
-# Optional RFC 8707 audience/resource param (SqlOS mints the client's seeded Audience automatically):
-# VITE_OIDC_AUDIENCE=ambitdb:db:<databaseId>
-```
+Open **http://localhost:5173** and try signing in as:
+- **Alice Chen (`alice@acme.local`)** — Acme Corp Admin (sees Acme's launch list; can share with Bob or Carol by name/email)
+- **Bob Ortiz (`bob@acme.local`)** — Acme Corp Member (starts with 0 lists until Alice shares one or Bob creates his own)
+- **Carol Patel (`carol@acme.local`)** — Acme Corp Member (cannot see Alice's or Bob's private lists)
+- **Mallory Vance (`mallory@globex.local`)** — Globex Corp Admin (sees only Globex Corp; zero visibility into Acme Corp, and even Alice cannot share an Acme list with Mallory)
 
-4. Register `http://localhost:5173/callback` (or your deployed origin's `/callback`) as an allowed redirect URI on your OIDC client (AmbitDB Cloud OIDC / SqlOS, Clerk, Auth0, Entra ID, or Keycloak).
-5. Start the React app:
+## Run the automated E2E tests
 
 ```bash
 npm install
-npm run dev
-```
-
-Open `http://localhost:5173` and click **Sign in with OIDC**.
-
----
-
-## Mode 2: Self-Hosted Local One-Command (`docker compose up`)
-
-Starts four containers on your machine:
-
-1. `db` — AmbitDB (`ghcr.io/ross-slaney/ambitdb:0.3.0`, or override `AMBITDB_IMAGE=ambitdb:dev`) initialized with `schema.sql` + `seed_local.sql`.
-2. `oidc` — `dev-oidc/` (**Local Dev OIDC Stub — in production use AmbitDB Cloud OIDC, SqlOS, Clerk, Auth0, or Entra ID**), serving real `/.well-known/openid-configuration`, `/.well-known/jwks.json`, `/authorize` (Alice / Bob / Carol picker), and `/token` with ephemeral 2048-bit RS256 keys.
-3. `rest` — Stock, unmodified `postgrest/postgrest:v12.2.8` using `PGRST_DB_PRE_REQUEST=ambit.postgrest_pre_request` and `PGRST_JWT_SECRET=@/shared/jwks.json`.
-4. `web` — Vite React app at `http://localhost:5173`.
-
-```bash
-# If testing a locally built AmbitDB image:
-# AMBITDB_IMAGE=ambitdb:dev docker compose up --build
-
-docker compose up --build
-```
-
-Then open `http://localhost:5173`, click **Sign in with OIDC**, and pick **Alice**, **Bob**, or **Carol**.
-
-### Self-Hosted with Your Own OIDC Provider
-
-Replace the `oidc` service in `docker-compose.yml` with your real OIDC provider (SqlOS, Clerk, Auth0, Entra ID, Keycloak):
-
-- Point `PGRST_JWT_SECRET` at your provider's JWKS JSON (or file) and set `PGRST_JWT_AUD` to your API audience.
-- Set `VITE_OIDC_ISSUER`, `VITE_OIDC_CLIENT_ID`, and (if needed) `VITE_OIDC_AUDIENCE` in `web`.
-- Ensure your `ambit.principals` rows match your OIDC JWT `sub` claims.
-
----
-
-## Automated E2E + Attacker Security Test Suite
-
-Runs the full OIDC PKCE flow (`src/lib/oidc.ts` against `dev-oidc/`), normal CRUD/sharing/cascade-delete journeys, and adversarial attacker scenarios (fail-closed anonymous access, wrong-audience JWT rejection, cross-tenant isolation, `created_by` forgery, `action_only` bypass on `INSERT` and `UPDATE`, `list_editor` sharing escalation, `list_owner` grant escalation, and missing `resource_id` rejection) against real AmbitDB + stock `postgrest/postgrest:v12.2.8`:
-
-```bash
-npm ci
 npm run build
-AMBIT_IMAGE=ambitdb:dev npm run test:e2e
+npm run test:e2e
 ```
+
+## License
+
+Apache-2.0 — see [`LICENSE`](./LICENSE). Copyright Genius Technology, Inc.

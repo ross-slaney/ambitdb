@@ -71,6 +71,12 @@ public interface IAmbitAdminClient
         string? displayName = null,
         CancellationToken cancellationToken = default);
 
+    Task DefineRoleAsync(
+        string roleKey,
+        IReadOnlyList<string> permissionKeys,
+        string? displayName = null,
+        CancellationToken cancellationToken = default);
+
     Task<int> DeleteRoleAsync(
         string roleKey,
         CancellationToken cancellationToken = default);
@@ -210,6 +216,8 @@ public interface IAmbitAdminClient
         string? creatorRoleKey = null,
         string? columnPoliciesJson = null,
         string? ownerColumn = null,
+        string? createdByColumn = null,
+        bool grantDelegates = true,
         CancellationToken cancellationToken = default);
 
     Task SetColumnPolicyAsync(
@@ -219,6 +227,31 @@ public interface IAmbitAdminClient
         string? updatePermission = null,
         string? actionKey = null,
         IReadOnlyList<string>? actionKeys = null,
+        CancellationToken cancellationToken = default);
+
+    Task SetImmutableColumnsAsync(
+        string tableName,
+        IReadOnlyList<string> columns,
+        CancellationToken cancellationToken = default);
+
+    Task SetActionOnlyColumnsAsync(
+        string tableName,
+        IReadOnlyList<string> columns,
+        IReadOnlyList<string> actionKeys,
+        string? updatePermission = null,
+        CancellationToken cancellationToken = default);
+
+    Task GrantDelegateAccessAsync(
+        string tableName,
+        string? roleName = null,
+        CancellationToken cancellationToken = default);
+
+    Task SyncDelegateGrantsAsync(
+        string? roleName = null,
+        CancellationToken cancellationToken = default);
+
+    Task EnablePostgRestAsync(
+        string schema = "public",
         CancellationToken cancellationToken = default);
 
     Task CreateSortIndexAsync(
@@ -313,6 +346,17 @@ public sealed class AmbitAdminClient : IAmbitAdminClient, IAsyncDisposable, IDis
     {
         await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await AmbitDbAdmin.UpsertRoleAsync(conn, roleKey, permissionKeys, displayName, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task DefineRoleAsync(
+        string roleKey,
+        IReadOnlyList<string> permissionKeys,
+        string? displayName = null,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await AmbitDbAdmin.DefineRoleAsync(conn, roleKey, permissionKeys, displayName, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -561,6 +605,8 @@ public sealed class AmbitAdminClient : IAmbitAdminClient, IAsyncDisposable, IDis
         string? creatorRoleKey = null,
         string? columnPoliciesJson = null,
         string? ownerColumn = null,
+        string? createdByColumn = null,
+        bool grantDelegates = true,
         CancellationToken cancellationToken = default)
     {
         await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -579,6 +625,8 @@ public sealed class AmbitAdminClient : IAmbitAdminClient, IAsyncDisposable, IDis
             creatorRoleKey,
             columnPoliciesJson,
             ownerColumn,
+            createdByColumn,
+            grantDelegates,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -594,6 +642,56 @@ public sealed class AmbitAdminClient : IAmbitAdminClient, IAsyncDisposable, IDis
         await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await AmbitDbAdmin.SetColumnPolicyAsync(
             conn, tableName, columnName, mode, updatePermission, actionKey, actionKeys, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task SetImmutableColumnsAsync(
+        string tableName,
+        IReadOnlyList<string> columns,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await AmbitDbAdmin.SetImmutableColumnsAsync(conn, tableName, columns, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task SetActionOnlyColumnsAsync(
+        string tableName,
+        IReadOnlyList<string> columns,
+        IReadOnlyList<string> actionKeys,
+        string? updatePermission = null,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await AmbitDbAdmin.SetActionOnlyColumnsAsync(conn, tableName, columns, actionKeys, updatePermission, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task GrantDelegateAccessAsync(
+        string tableName,
+        string? roleName = null,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await AmbitDbAdmin.GrantDelegateAccessAsync(conn, tableName, roleName, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task SyncDelegateGrantsAsync(
+        string? roleName = null,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await AmbitDbAdmin.SyncDelegateGrantsAsync(conn, roleName, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task EnablePostgRestAsync(
+        string schema = "public",
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await AmbitDbAdmin.EnablePostgRestAsync(conn, schema, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -718,14 +816,8 @@ public static partial class AmbitDbAdmin
         if (mode is not ("admin" or "direct" or "delegate"))
             throw new ArgumentException("mode must be 'admin', 'direct', or 'delegate'.", nameof(mode));
 
-        await using var cmd = new NpgsqlCommand("""
-            INSERT INTO ambit.db_roles (pg_role, mode, principal_id, allowed_scope_resource_id)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (pg_role) DO UPDATE
-            SET mode                      = EXCLUDED.mode,
-                principal_id              = EXCLUDED.principal_id,
-                allowed_scope_resource_id = EXCLUDED.allowed_scope_resource_id
-            """, connection);
+        await using var cmd = new NpgsqlCommand(
+            "SELECT ambit.register_db_role($1::name, $2, $3, $4)", connection);
         cmd.Parameters.AddWithValue(roleName);
         cmd.Parameters.AddWithValue(mode);
         cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)principalId ?? DBNull.Value });
@@ -838,6 +930,38 @@ public static partial class AmbitDbAdmin
         }
 
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async Task DefineRoleAsync(
+        NpgsqlConnection connection,
+        string roleKey,
+        IReadOnlyList<string> permissionKeys,
+        string? displayName = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(roleKey);
+        ArgumentNullException.ThrowIfNull(permissionKeys);
+
+        var perms = permissionKeys
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        await using var cmd = new NpgsqlCommand(
+            "SELECT ambit.define_role($1, $2, $3)", connection);
+        cmd.Parameters.AddWithValue(roleKey);
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text,
+            Value = perms
+        });
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            NpgsqlDbType = NpgsqlDbType.Text,
+            Value = (object?)displayName ?? DBNull.Value
+        });
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public static async Task UpsertPrincipalAsync(
@@ -1441,6 +1565,8 @@ public static partial class AmbitDbAdmin
         string? creatorRoleKey = null,
         string? columnPoliciesJson = null,
         string? ownerColumn = null,
+        string? createdByColumn = null,
+        bool grantDelegates = true,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(connection);
@@ -1463,7 +1589,9 @@ public static partial class AmbitDbAdmin
                 p_parent_table              => CASE WHEN $10 IS NULL THEN NULL ELSE $10::regclass END,
                 p_column_policies           => $11,
                 p_creator_role              => $12,
-                p_owner_column              => $13
+                p_owner_column              => $13,
+                p_created_by_column         => $14,
+                p_grant_delegates           => $15
             )
             """, connection);
         cmd.Parameters.AddWithValue(tableName);
@@ -1483,6 +1611,116 @@ public static partial class AmbitDbAdmin
         });
         cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)creatorRoleKey ?? DBNull.Value });
         cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)ownerColumn ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)createdByColumn ?? DBNull.Value });
+        cmd.Parameters.AddWithValue(grantDelegates);
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async Task SetImmutableColumnsAsync(
+        NpgsqlConnection connection,
+        string tableName,
+        IReadOnlyList<string> columns,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
+        ArgumentNullException.ThrowIfNull(columns);
+
+        await using var cmd = new NpgsqlCommand(
+            "SELECT ambit.set_immutable_columns($1::regclass, $2)", connection);
+        cmd.Parameters.AddWithValue(tableName);
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text,
+            Value = columns.Where(c => !string.IsNullOrWhiteSpace(c)).ToArray()
+        });
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async Task SetActionOnlyColumnsAsync(
+        NpgsqlConnection connection,
+        string tableName,
+        IReadOnlyList<string> columns,
+        IReadOnlyList<string> actionKeys,
+        string? updatePermission = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
+        ArgumentNullException.ThrowIfNull(columns);
+        ArgumentNullException.ThrowIfNull(actionKeys);
+
+        await using var cmd = new NpgsqlCommand(
+            "SELECT ambit.set_action_only_columns($1::regclass, $2, $3, $4)", connection);
+        cmd.Parameters.AddWithValue(tableName);
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text,
+            Value = columns.Where(c => !string.IsNullOrWhiteSpace(c)).ToArray()
+        });
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text,
+            Value = actionKeys.Where(a => !string.IsNullOrWhiteSpace(a)).ToArray()
+        });
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            NpgsqlDbType = NpgsqlDbType.Text,
+            Value = (object?)updatePermission ?? DBNull.Value
+        });
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async Task GrantDelegateAccessAsync(
+        NpgsqlConnection connection,
+        string tableName,
+        string? roleName = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
+        if (roleName is not null)
+            ValidateIdentifier(roleName, nameof(roleName));
+
+        await using var cmd = new NpgsqlCommand(
+            "SELECT ambit.grant_delegate_access($1::regclass, CASE WHEN $2 IS NULL THEN NULL ELSE $2::name END)", connection);
+        cmd.Parameters.AddWithValue(tableName);
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)roleName ?? DBNull.Value });
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async Task SyncDelegateGrantsAsync(
+        NpgsqlConnection connection,
+        string? roleName = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        if (roleName is not null)
+            ValidateIdentifier(roleName, nameof(roleName));
+
+        await using var cmd = new NpgsqlCommand(
+            "SELECT ambit.sync_delegate_grants(CASE WHEN $1 IS NULL THEN NULL ELSE $1::name END)", connection);
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)roleName ?? DBNull.Value });
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async Task EnablePostgRestAsync(
+        NpgsqlConnection connection,
+        string schema = "public",
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ValidateIdentifier(schema, nameof(schema));
+        if (string.Equals(schema, "ambit", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(schema, "ambit_sys", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(schema, "pg_catalog", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(schema, "information_schema", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException($"Cannot enable PostgREST wrappers in internal schema '{schema}'.", nameof(schema));
+        }
+
+        await using var cmd = new NpgsqlCommand("SELECT ambit.enable_postgrest($1::name)", connection);
+        cmd.Parameters.AddWithValue(schema);
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 

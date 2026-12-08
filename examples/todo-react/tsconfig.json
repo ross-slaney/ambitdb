@@ -6,10 +6,9 @@
     "moduleResolution": "Bundler",
     "jsx": "react-jsx",
     "strict": true,
+    "types": ["vite/client"],
     "noEmit": true,
-    "skipLibCheck": true,
-    "isolatedModules": true,
-    "types": ["vite/client"]
+    "skipLibCheck": true
   },
   "include": ["src"]
 }

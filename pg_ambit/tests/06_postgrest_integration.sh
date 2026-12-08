@@ -60,70 +60,47 @@ SQL
 docker exec -i "$DB_CONTAINER" psql -U postgres -d postgrest_test -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
 CREATE SCHEMA app;
 
--- Non-superuser delegate role used by PostgREST
+-- Non-superuser delegate role used by PostgREST (registered via 0.4.0 register_db_role — ZERO manual GRANTs!)
 CREATE ROLE postgrest_api LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD 'pgrst_secret';
-INSERT INTO ambit.db_roles (pg_role, mode, principal_id, allowed_scope_resource_id)
-VALUES ('postgrest_api', 'delegate', NULL, NULL);
+SELECT ambit.register_db_role('postgrest_api', 'delegate');
 
--- Resource hierarchy types
-INSERT INTO ambit.resource_types (id, allowed_parents) VALUES
-    ('org',       '{}'),
-    ('workspace', ARRAY['org']),
-    ('list',      ARRAY['workspace']),
-    ('todo_item', ARRAY['list']);
+-- Resource hierarchy types (0.4.0 declarative helper)
+SELECT ambit.define_resource_type('org');
+SELECT ambit.define_resource_type('workspace', ARRAY['org']);
+SELECT ambit.define_resource_type('list',      ARRAY['workspace']);
+SELECT ambit.define_resource_type('todo_item', ARRAY['list']);
 
-SELECT ambit.create_resource('org:main',  NULL,       'org',       'Main Org');
-SELECT ambit.create_resource('ws:shared', 'org:main', 'workspace', 'Shared Workspace');
+SELECT ambit.create_resource('org:main',   NULL,        'org',       'Main Org');
+SELECT ambit.create_resource('ws:shared',  'org:main',  'workspace', 'Shared Workspace');
+SELECT ambit.create_resource('org:other',  NULL,        'org',       'Other Org');
+SELECT ambit.create_resource('ws:other',   'org:other', 'workspace', 'Other Workspace');
 
 -- Principals
 INSERT INTO ambit.principals (id, principal_type, display_name) VALUES
     ('user:alice', 'user', 'Alice'),
-    ('user:bob',   'user', 'Bob');
+    ('user:bob',   'user', 'Bob'),
+    ('user:eve',   'user', 'Eve (Other Org)');
 
--- Permissions & Roles
-INSERT INTO ambit.permissions (id, resource_type) VALUES
-    ('ws.read',        'workspace'),
-    ('lists.read',     'list'),
-    ('lists.create',   'list'),
-    ('lists.update',   'list'),
-    ('lists.delete',   'list'),
-    ('lists.share',    'list'),
-    ('items.read',     'todo_item'),
-    ('items.create',   'todo_item'),
-    ('items.update',   'todo_item'),
-    ('items.complete', 'todo_item'),
-    ('items.delete',   'todo_item');
+-- Roles & auto-created permissions (0.4.0 declarative helper)
+SELECT ambit.define_role('org_member',  ARRAY['ws.read'], 'Org Member');
+SELECT ambit.define_role('ws_creator',  ARRAY['ws.read', 'lists.create'], 'Workspace Creator');
+SELECT ambit.define_role('list_owner',  ARRAY[
+    'lists.read', 'lists.update', 'lists.delete', 'lists.share',
+    'items.read', 'items.create', 'items.update', 'items.complete', 'items.delete'
+], 'List Owner');
+SELECT ambit.define_role('list_editor', ARRAY[
+    'lists.read', 'items.read', 'items.create', 'items.update', 'items.complete'
+], 'List Editor');
+SELECT ambit.define_role('list_viewer', ARRAY['lists.read', 'items.read'], 'List Viewer');
 
-INSERT INTO ambit.roles (id, name) VALUES
-    ('ws_creator',  'Workspace Creator'),
-    ('list_owner',  'List Owner'),
-    ('list_editor', 'List Editor'),
-    ('list_viewer', 'List Viewer');
-
-INSERT INTO ambit.role_permissions (role_id, permission_id) VALUES
-    ('ws_creator',  'ws.read'),
-    ('ws_creator',  'lists.create'),
-    ('list_owner',  'lists.read'),
-    ('list_owner',  'lists.update'),
-    ('list_owner',  'lists.delete'),
-    ('list_owner',  'lists.share'),
-    ('list_owner',  'items.read'),
-    ('list_owner',  'items.create'),
-    ('list_owner',  'items.update'),
-    ('list_owner',  'items.complete'),
-    ('list_owner',  'items.delete'),
-    ('list_editor', 'lists.read'),
-    ('list_editor', 'items.read'),
-    ('list_editor', 'items.create'),
-    ('list_editor', 'items.update'),
-    ('list_editor', 'items.complete'),
-    ('list_viewer', 'lists.read'),
-    ('list_viewer', 'items.read');
-
--- Both Alice and Bob can create lists in ws:shared, but cannot see each other's lists unless shared
+-- Alice and Bob both belong to org:main + can create lists in ws:shared; Eve belongs ONLY to org:other
 INSERT INTO ambit.grants (subject_id, role_id, resource_id) VALUES
+    ('user:alice', 'org_member', 'org:main'),
+    ('user:bob',   'org_member', 'org:main'),
+    ('user:eve',   'org_member', 'org:other'),
     ('user:alice', 'ws_creator', 'ws:shared'),
-    ('user:bob',   'ws_creator', 'ws:shared');
+    ('user:bob',   'ws_creator', 'ws:shared'),
+    ('user:eve',   'ws_creator', 'ws:other');
 
 -- Tables
 CREATE TABLE app.workspaces (
@@ -132,13 +109,16 @@ CREATE TABLE app.workspaces (
     name        text NOT NULL
 );
 
-INSERT INTO app.workspaces (id, resource_id, name) VALUES (1, 'ws:shared', 'Shared Workspace');
+INSERT INTO app.workspaces (id, resource_id, name) VALUES
+    (1, 'ws:shared', 'Shared Workspace'),
+    (2, 'ws:other',  'Other Workspace');
 
 CREATE TABLE app.todo_lists (
     id           bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
     workspace_id bigint NOT NULL DEFAULT 1 REFERENCES app.workspaces(id),
     resource_id  text UNIQUE REFERENCES ambit.resources(id),
-    title        text NOT NULL
+    title        text NOT NULL,
+    created_by   text NOT NULL
 );
 
 CREATE TABLE app.todo_items (
@@ -146,12 +126,13 @@ CREATE TABLE app.todo_items (
     list_id      bigint NOT NULL REFERENCES app.todo_lists(id) ON DELETE CASCADE,
     resource_id  text UNIQUE REFERENCES ambit.resources(id),
     title        text NOT NULL,
+    created_by   text NOT NULL,
     completed    boolean NOT NULL DEFAULT false,
     completed_by text NULL,
     completed_at timestamptz NULL
 );
 
--- Protect tables
+-- Protect tables (auto-grants DML + sequences to postgrest_api via p_grant_delegates => true!)
 SELECT ambit.protect_table(
     p_table             => 'app.workspaces'::regclass,
     p_resource_type     => 'workspace',
@@ -170,7 +151,8 @@ SELECT ambit.protect_table(
     p_owns_resource             => true,
     p_parent_column             => 'workspace_id',
     p_parent_table              => 'app.workspaces'::regclass,
-    p_creator_role              => 'list_owner'
+    p_creator_role              => 'list_owner',
+    p_created_by_column         => 'created_by'
 );
 
 SELECT ambit.protect_table(
@@ -183,16 +165,19 @@ SELECT ambit.protect_table(
     p_resource_column           => 'resource_id',
     p_owns_resource             => true,
     p_parent_column             => 'list_id',
-    p_parent_table              => 'app.todo_lists'::regclass
+    p_parent_table              => 'app.todo_lists'::regclass,
+    p_created_by_column         => 'created_by'
 );
 
-SELECT ambit.set_column_policy('app.todo_items'::regclass, 'id',           'immutable');
-SELECT ambit.set_column_policy('app.todo_items'::regclass, 'title',        'permission', 'items.update');
-SELECT ambit.set_column_policy('app.todo_items'::regclass, 'completed',    'action_only', NULL, 'item.complete');
-SELECT ambit.set_column_policy('app.todo_items'::regclass, 'completed_by', 'action_only', NULL, 'item.complete');
-SELECT ambit.set_column_policy('app.todo_items'::regclass, 'completed_at', 'action_only', NULL, 'item.complete');
+SELECT ambit.set_immutable_columns('app.todo_items'::regclass, ARRAY['id']);
+SELECT ambit.set_column_policy('app.todo_items'::regclass, 'title', 'permission', 'items.update');
+SELECT ambit.set_action_only_columns(
+    'app.todo_items'::regclass,
+    ARRAY['completed', 'completed_by', 'completed_at'],
+    ARRAY['item.complete']
+);
 
--- Register actions
+-- Register actions (including cross-tenant org guard on list.share!)
 SELECT ambit.register_action(
     'item.complete',
     'items.complete',
@@ -210,24 +195,12 @@ SELECT ambit.register_action(
 SELECT ambit.register_action(
     'list.share',
     'lists.share',
-    $$SELECT ambit.action_grant($1->>'resource_id', $1->>'target_principal', $1->>'role_key')$$,
+    $$SELECT ambit.action_grant($1->>'resource_id', $1->>'target_principal', $1->>'role_key', NULL, NULL, 'org')$$,
     ARRAY['list_editor', 'list_viewer']
 );
 
--- RPC entrypoint in app schema for PostgREST (/rpc/run_action)
-CREATE FUNCTION app.run_action(action_key text, payload jsonb DEFAULT '{}'::jsonb)
-RETURNS jsonb
-LANGUAGE sql
-SECURITY INVOKER
-SET search_path = pg_catalog, ambit, app
-AS $$
-    SELECT ambit.run(action_key, payload);
-$$;
-
-GRANT USAGE ON SCHEMA app TO postgrest_api;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA app TO postgrest_api;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA app TO postgrest_api;
-GRANT EXECUTE ON FUNCTION app.run_action(text, jsonb) TO postgrest_api;
+-- Pre-installed PostgREST RPC wrappers (/rpc/run_action + /rpc/can_batch) with ZERO manual GRANTs!
+SELECT ambit.enable_postgrest('app');
 SQL
 
 echo "==> Generating ephemeral RS256 JWKS and signed JWTs..."
@@ -345,10 +318,14 @@ if [ "$code" != "201" ]; then
 fi
 ALICE_SHARED_LIST_ID=$(node -e 'const r = JSON.parse(process.argv[1]); console.log(r[0].id);' "$body")
 ALICE_SHARED_LIST_RES=$(node -e 'const r = JSON.parse(process.argv[1]); console.log(r[0].resource_id);' "$body")
+ALICE_SHARED_LIST_CB=$(node -e 'const r = JSON.parse(process.argv[1]); console.log(r[0].created_by || "");' "$body")
 if [ -z "$ALICE_SHARED_LIST_RES" ] || [ "$ALICE_SHARED_LIST_RES" = "null" ]; then
     record_fail "Alice POST /todo_lists did not auto-allocate resource_id: $body"
 fi
-record_pass "Alice POST /todo_lists created shared list id=$ALICE_SHARED_LIST_ID res=$ALICE_SHARED_LIST_RES"
+if [ "$ALICE_SHARED_LIST_CB" != "user:alice" ]; then
+    record_fail "Alice POST /todo_lists did not auto-stamp created_by=user:alice: $body"
+fi
+record_pass "Alice POST /todo_lists auto-stamped resource_id=$ALICE_SHARED_LIST_RES and created_by=$ALICE_SHARED_LIST_CB"
 
 resp=$(http_req POST "/todo_lists" "$ALICE_JWT" '{"title":"Alice Private List"}' "Prefer: return=representation")
 code=$(echo "$resp" | tail -n 1)
@@ -357,6 +334,26 @@ if [ "$code" != "201" ]; then
     record_fail "Alice POST /todo_lists (private) expected 201, got HTTP $code body=$body"
 fi
 record_pass "Alice POST /todo_lists created private list"
+
+# 3b. Spoofing created_by on POST /todo_lists MUST be rejected (401/403 + 42501)
+resp=$(http_req POST "/todo_lists" "$ALICE_JWT" '{"title":"Spoofed List","created_by":"user:bob"}' "Prefer: return=representation")
+code=$(echo "$resp" | tail -n 1)
+body=$(echo "$resp" | sed '$d')
+if { [ "$code" = "403" ] || [ "$code" = "401" ]; } && echo "$body" | grep -q "42501"; then
+    record_pass "Alice POST /todo_lists with spoofed created_by=user:bob rejected (HTTP $code / 42501)"
+else
+    record_fail "Alice POST /todo_lists spoofed created_by expected 401/403 + 42501, got HTTP $code body=$body"
+fi
+
+# 3c. Mutating created_by on PATCH /todo_lists MUST be rejected as implicitly immutable (401/403 + 42501)
+resp=$(http_req PATCH "/todo_lists?id=eq.${ALICE_SHARED_LIST_ID}" "$ALICE_JWT" '{"created_by":"user:bob"}')
+code=$(echo "$resp" | tail -n 1)
+body=$(echo "$resp" | sed '$d')
+if { [ "$code" = "403" ] || [ "$code" = "401" ]; } && echo "$body" | grep -q "42501"; then
+    record_pass "Alice PATCH /todo_lists mutating created_by rejected (HTTP $code / 42501)"
+else
+    record_fail "Alice PATCH /todo_lists mutating created_by expected 401/403 + 42501, got HTTP $code body=$body"
+fi
 
 # 4. Alice GET /todo_lists returns both lists
 resp=$(http_req GET "/todo_lists?order=id.asc" "$ALICE_JWT")
@@ -369,8 +366,8 @@ else
     record_fail "Alice GET /todo_lists expected HTTP 200 with 2 lists, got HTTP $code body=$body"
 fi
 
-# 5. Alice creates a todo item in shared list
-resp=$(http_req POST "/todo_items" "$ALICE_JWT" "{\"list_id\":${ALICE_SHARED_LIST_ID},\"title\":\"Ship v0.3.0\"}" "Prefer: return=representation")
+# 5. Alice creates a todo item in shared list (omits created_by -> auto-stamped!)
+resp=$(http_req POST "/todo_items" "$ALICE_JWT" "{\"list_id\":${ALICE_SHARED_LIST_ID},\"title\":\"Ship v0.4.0\"}" "Prefer: return=representation")
 code=$(echo "$resp" | tail -n 1)
 body=$(echo "$resp" | sed '$d')
 if [ "$code" != "201" ]; then
@@ -378,9 +375,13 @@ if [ "$code" != "201" ]; then
 fi
 ITEM_ID=$(node -e 'const r = JSON.parse(process.argv[1]); console.log(r[0].id);' "$body")
 ITEM_RES=$(node -e 'const r = JSON.parse(process.argv[1]); console.log(r[0].resource_id);' "$body")
-record_pass "Alice POST /todo_items created item id=$ITEM_ID res=$ITEM_RES"
+ITEM_CB=$(node -e 'const r = JSON.parse(process.argv[1]); console.log(r[0].created_by || "");' "$body")
+if [ "$ITEM_CB" != "user:alice" ]; then
+    record_fail "Alice POST /todo_items did not auto-stamp created_by=user:alice: $body"
+fi
+record_pass "Alice POST /todo_items created item id=$ITEM_ID res=$ITEM_RES created_by=$ITEM_CB"
 
-# 6. Alice completes item via POST /rpc/run_action
+# 6. Alice completes item via POST /rpc/run_action (installed by ambit.enable_postgrest('app'))
 resp=$(http_req POST "/rpc/run_action" "$ALICE_JWT" "{\"action_key\":\"item.complete\",\"payload\":{\"resource_id\":\"${ITEM_RES}\",\"item_id\":${ITEM_ID}}}")
 code=$(echo "$resp" | tail -n 1)
 body=$(echo "$resp" | sed '$d')
@@ -391,15 +392,45 @@ else
     record_fail "Alice POST /rpc/run_action (item.complete) expected HTTP 200 completed_by=user:alice, got HTTP $code body=$body"
 fi
 
-# 7. Alice shares shared list with Bob as list_viewer via POST /rpc/run_action
+# 7. Alice shares shared list with same-org Bob as list_viewer via POST /rpc/run_action
 resp=$(http_req POST "/rpc/run_action" "$ALICE_JWT" "{\"action_key\":\"list.share\",\"payload\":{\"resource_id\":\"${ALICE_SHARED_LIST_RES}\",\"target_principal\":\"user:bob\",\"role_key\":\"list_viewer\"}}")
 code=$(echo "$resp" | tail -n 1)
 body=$(echo "$resp" | sed '$d')
 share_ok=$(node -e 'console.log(String(JSON.parse(process.argv[1]).ok))' "$body")
 if [ "$code" = "200" ] && [ "$share_ok" = "true" ]; then
-    record_pass "Alice POST /rpc/run_action (list.share) granted list_viewer to user:bob"
+    record_pass "Alice POST /rpc/run_action (list.share) granted list_viewer to same-org user:bob"
 else
     record_fail "Alice POST /rpc/run_action (list.share) expected HTTP 200 ok=true, got HTTP $code body=$body"
+fi
+
+# 7b. Cross-org share to user:eve (org:other) MUST be rejected by p_require_same_ancestor_type => 'org' (401/403 + 42501)
+resp=$(http_req POST "/rpc/run_action" "$ALICE_JWT" "{\"action_key\":\"list.share\",\"payload\":{\"resource_id\":\"${ALICE_SHARED_LIST_RES}\",\"target_principal\":\"user:eve\",\"role_key\":\"list_viewer\"}}")
+code=$(echo "$resp" | tail -n 1)
+body=$(echo "$resp" | sed '$d')
+if { [ "$code" = "403" ] || [ "$code" = "401" ]; } && echo "$body" | grep -q "42501"; then
+    record_pass "Alice POST /rpc/run_action (list.share -> cross-org user:eve) rejected (HTTP $code / 42501)"
+else
+    record_fail "Cross-org list.share expected 401/403 + 42501, got HTTP $code body=$body"
+fi
+
+# 7c. POST /rpc/can_batch (installed by ambit.enable_postgrest('app')) works for Alice, Bob, and fails closed unauthenticated!
+resp=$(http_req POST "/rpc/can_batch" "$BOB_JWT" "{\"permissions\":[\"lists.read\",\"lists.delete\"],\"resource_ids\":[\"${ALICE_SHARED_LIST_RES}\"]}")
+code=$(echo "$resp" | tail -n 1)
+body=$(echo "$resp" | sed '$d')
+bob_matrix=$(node -e 'const rows = JSON.parse(process.argv[1]).sort((a,b)=>a.permission.localeCompare(b.permission)); console.log(rows.map(r=>`${r.permission}=${r.allowed}`).join(","));' "$body")
+if [ "$code" = "200" ] && [ "$bob_matrix" = "lists.delete=false,lists.read=true" ]; then
+    record_pass "Bob POST /rpc/can_batch returned exact matrix ($bob_matrix)"
+else
+    record_fail "Bob POST /rpc/can_batch expected lists.delete=false,lists.read=true, got HTTP $code body=$body"
+fi
+
+resp=$(http_req POST "/rpc/can_batch" "" '{"permissions":[],"resource_ids":[]}')
+code=$(echo "$resp" | tail -n 1)
+body=$(echo "$resp" | sed '$d')
+if { [ "$code" = "403" ] || [ "$code" = "401" ]; } && echo "$body" | grep -q "42501"; then
+    record_pass "Unauthenticated POST /rpc/can_batch with empty arrays failed closed (HTTP $code / 42501)"
+else
+    record_fail "Unauthenticated POST /rpc/can_batch expected 401/403 + 42501, got HTTP $code body=$body"
 fi
 
 # 8. Bob GET /todo_lists -> sees ONLY the 1 shared list (0 private Alice lists!)

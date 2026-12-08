@@ -471,9 +471,8 @@ public static class AmbitDbContextExtensions
         var rows = await dbContext.Database
             .SqlQueryRaw<CanBatchRow>(
                 """
-                SELECT p AS "PermissionKey", r AS "ResourceId", ambit.can(p, r) AS "Allowed"
-                FROM unnest(@p_perms) AS p
-                CROSS JOIN unnest(@p_resources) AS r
+                SELECT permission AS "PermissionKey", resource_id AS "ResourceId", allowed AS "Allowed"
+                FROM ambit.can_batch(@p_perms, @p_resources)
                 """,
                 pPerms,
                 pResources)

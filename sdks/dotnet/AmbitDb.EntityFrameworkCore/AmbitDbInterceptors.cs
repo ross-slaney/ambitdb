@@ -213,7 +213,7 @@ public sealed partial class AmbitDbCommandInterceptor : DbCommandInterceptor
     private static partial Regex LockingClauseRegex();
 
     [GeneratedRegex(
-        @"(?:\""?ambit\""?\s*\.\s*\""?(?:run|action_[a-z0-9_]*|create_resource|rebuild_euler_tree|protect_table|set_column_policy|register_action|create_sort_index|set_principal)\""?|\b(?:nextval|setval|currval|lastval|set_config|pg_advisory_lock|pg_advisory_lock_shared|pg_advisory_xact_lock|pg_advisory_xact_lock_shared|pg_try_advisory_lock|pg_try_advisory_lock_shared|pg_try_advisory_xact_lock|pg_try_advisory_xact_lock_shared|pg_advisory_unlock|pg_advisory_unlock_shared|pg_advisory_unlock_all|pg_notify|lo_create|lo_creat|lo_unlink|lo_import|lo_export|lo_put)\b)\s*\(",
+        @"(?:\""?ambit\""?\s*\.\s*\""?(?:run|action_[a-z0-9_]*|create_resource|rebuild_euler_tree|protect_table|set_column_policy|set_immutable_columns|set_action_only_columns|register_action|create_sort_index|set_principal|enable_postgrest|grant_delegate_access|sync_delegate_grants|register_db_role|define_resource_type|define_role)\""?|\b(?:nextval|setval|currval|lastval|set_config|pg_advisory_lock|pg_advisory_lock_shared|pg_advisory_xact_lock|pg_advisory_xact_lock_shared|pg_try_advisory_lock|pg_try_advisory_lock_shared|pg_try_advisory_xact_lock|pg_try_advisory_xact_lock_shared|pg_advisory_unlock|pg_advisory_unlock_shared|pg_advisory_unlock_all|pg_notify|lo_create|lo_creat|lo_unlink|lo_import|lo_export|lo_put)\b)\s*\(",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex MutatingFunctionRegex();
 

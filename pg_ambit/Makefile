@@ -7,7 +7,7 @@ OBJS = \
 	src/ambit_gist.o
 
 EXTENSION = pg_ambit
-DATA = pg_ambit--1.0.sql
+DATA = pg_ambit--1.0.sql pg_ambit--1.1.sql pg_ambit--1.0--1.1.sql
 PGFILEDESC = "pg_ambit - Native PostgreSQL hierarchical authorization and subtree-aware GiST index"
 
 PG_CFLAGS = -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-clobbered -Wno-sign-compare

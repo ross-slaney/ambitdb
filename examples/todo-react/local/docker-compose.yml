@@ -1,6 +1,6 @@
 services:
   db:
-    image: ${AMBITDB_IMAGE:-ghcr.io/ross-slaney/ambitdb:0.3.0}
+    image: ${AMBITDB_IMAGE:-ghcr.io/ross-slaney/ambitdb:0.4.0}
     environment:
       POSTGRES_DB: ambit_todos
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ambit-local-dev}
@@ -8,15 +8,16 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - ./schema.sql:/docker-entrypoint-initdb.d/020-schema.sql:ro
-      - ./seed_local.sql:/docker-entrypoint-initdb.d/030-seed-local.sql:ro
+      - ../schema.sql:/docker-entrypoint-initdb.d/020-schema.sql:ro
+      - ./seed.sql:/docker-entrypoint-initdb.d/030-seed.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d ambit_todos"]
       interval: 2s
       timeout: 5s
       retries: 20
 
-  # Local Dev OIDC Stub — in production use AmbitDB Cloud OIDC, SqlOS, Clerk, Auth0, or Entra ID.
+  # Local Dev OIDC Stub (OAuth 2.1 + PKCE + id_token + JWKS).
+  # In production, deploy static files pointed at AmbitDB Cloud OIDC (or Clerk/Auth0/Entra/SqlOS).
   oidc:
     build:
       context: ./dev-oidc
@@ -35,7 +36,7 @@ services:
       timeout: 5s
       retries: 15
 
-  # Stock, unmodified open-source PostgREST
+  # Stock, unmodified open-source PostgREST (hosted automatically by AmbitDB Cloud)
   rest:
     image: postgrest/postgrest:v12.2.8
     depends_on:
@@ -58,14 +59,15 @@ services:
 
   web:
     build:
-      context: .
+      context: ..
+      dockerfile: local/Dockerfile
     depends_on:
       - rest
       - oidc
     environment:
       VITE_REST_URL: http://localhost:3000
       VITE_OIDC_ISSUER: http://localhost:8081
-      VITE_OIDC_CLIENT_ID: todo-react-local
+      VITE_OIDC_CLIENT_ID: todo-local
       VITE_OIDC_AUDIENCE: ambitdb:db:local
     ports:
       - "5173:5173"

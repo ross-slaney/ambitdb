@@ -60,6 +60,8 @@ typedef struct AmbitTablePolicy
     char  creator_role_key[AMBIT_MAX_PRINCIPAL_LEN];
     bool  has_owner_column;
     char  owner_column[NAMEDATALEN];
+    bool  has_created_by_column;
+    char  created_by_column[NAMEDATALEN];
 } AmbitTablePolicy;
 
 typedef struct AmbitColPolicy
@@ -122,18 +124,34 @@ ambit_load_table_policy(Oid relid, AmbitTablePolicy *pol)
         Oid   argtypes[1] = {REGCLASSOID};
         Datum argvals[1] = {ObjectIdGetDatum(relid)};
         char  argnulls[1] = {' '};
+        Oid   ambit_nsp = get_namespace_oid("ambit", true);
+        Oid   tp_relid = OidIsValid(ambit_nsp) ? get_relname_relid("table_policies", ambit_nsp) : InvalidOid;
+        bool  has_cb_col = (OidIsValid(tp_relid) && get_attnum(tp_relid, "created_by_column") != InvalidAttrNumber);
         int   ret;
 
         if (SPI_connect() != SPI_OK_CONNECT)
             elog(ERROR, "ambit: SPI_connect failed in load_table_policy");
 
-        ret = SPI_execute_with_args(
-            "SELECT resource_column, resource_type, owns_resource, "
-            "       parent_column, parent_table, select_permission, "
-            "       insert_permission, delete_permission, update_default_permission, "
-            "       creator_role_key, owner_column "
-            "FROM ambit.table_policies WHERE table_regclass = $1",
-            1, argtypes, argvals, argnulls, true, 1);
+        if (has_cb_col)
+        {
+            ret = SPI_execute_with_args(
+                "SELECT resource_column, resource_type, owns_resource, "
+                "       parent_column, parent_table, select_permission, "
+                "       insert_permission, delete_permission, update_default_permission, "
+                "       creator_role_key, owner_column, created_by_column "
+                "FROM ambit.table_policies WHERE table_regclass = $1",
+                1, argtypes, argvals, argnulls, true, 1);
+        }
+        else
+        {
+            ret = SPI_execute_with_args(
+                "SELECT resource_column, resource_type, owns_resource, "
+                "       parent_column, parent_table, select_permission, "
+                "       insert_permission, delete_permission, update_default_permission, "
+                "       creator_role_key, owner_column "
+                "FROM ambit.table_policies WHERE table_regclass = $1",
+                1, argtypes, argvals, argnulls, true, 1);
+        }
 
         if (ret == SPI_OK_SELECT && SPI_processed == 1)
         {
@@ -177,6 +195,12 @@ ambit_load_table_policy(Oid relid, AmbitTablePolicy *pol)
 
             d = SPI_getbinval(tup, td, 11, &isnull);
             if (!isnull) { s = TextDatumGetCString(d); strlcpy(pol->owner_column, s, sizeof(pol->owner_column)); pol->has_owner_column = (pol->owner_column[0] != '\0'); pfree(s); }
+
+            if (has_cb_col)
+            {
+                d = SPI_getbinval(tup, td, 12, &isnull);
+                if (!isnull) { s = TextDatumGetCString(d); strlcpy(pol->created_by_column, s, sizeof(pol->created_by_column)); pol->has_created_by_column = (pol->created_by_column[0] != '\0'); pfree(s); }
+            }
         }
         SPI_finish();
     }
@@ -792,6 +816,69 @@ ambit_enforce_insert(PG_FUNCTION_ARGS)
             pfree(col_pols);
     }
 
+    /* Built-in created_by_column: auto-stamp NULL/empty with current principal, reject spoofing */
+    if (pol.has_created_by_column && !is_admin)
+    {
+        int               c_attnum = SPI_fnumber(tupdesc, pol.created_by_column);
+        Form_pg_attribute c_att;
+        bool              c_isnull;
+        Datum             c_datum;
+        bool              needs_stamp = false;
+
+        if (c_attnum <= 0)
+            elog(ERROR, "ambit: created_by column \"%s\" not found on table \"%s\"",
+                 pol.created_by_column, RelationGetRelationName(rel));
+
+        c_att = TupleDescAttr(tupdesc, c_attnum - 1);
+        if (c_att->attisdropped)
+            elog(ERROR, "ambit: created_by column \"%s\" is dropped on table \"%s\"",
+                 pol.created_by_column, RelationGetRelationName(rel));
+
+        c_datum = SPI_getbinval(newtuple, tupdesc, c_attnum, &c_isnull);
+        if (c_isnull)
+        {
+            needs_stamp = true;
+        }
+        else
+        {
+            char *cb_val = ambit_datum_to_cstring(c_datum, c_att->atttypid);
+            if (cb_val[0] == '\0')
+            {
+                needs_stamp = true;
+            }
+            else if (strcmp(cb_val, principal) != 0)
+            {
+                pfree(cb_val);
+                ereport(ERROR,
+                        (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                         errmsg("ambit: %s must match authenticated principal (%s)",
+                                pol.created_by_column, principal)));
+            }
+            pfree(cb_val);
+        }
+
+        if (needs_stamp)
+        {
+            Datum stamp_val;
+            bool  stamp_null = false;
+
+            if (c_att->atttypid == TEXTOID)
+            {
+                stamp_val = CStringGetTextDatum(principal);
+            }
+            else
+            {
+                Oid typinput;
+                Oid typioparam;
+                getTypeInputInfo(c_att->atttypid, &typinput, &typioparam);
+                stamp_val = OidInputFunctionCall(typinput, principal, typioparam, c_att->atttypmod);
+            }
+
+            newtuple = heap_modify_tuple_by_cols(newtuple, tupdesc, 1, &c_attnum,
+                                                 &stamp_val, &stamp_null);
+        }
+    }
+
     /* User-self owner_column mode: caller may only insert rows owned by themselves */
     if (pol.has_owner_column)
     {
@@ -1218,6 +1305,15 @@ ambit_enforce_update(PG_FUNCTION_ARGS)
                 ereport(ERROR,
                         (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
                          errmsg("ambit: resource column \"%s\" on \"%s\" is immutable",
+                                col_name, RelationGetRelationName(rel))));
+            }
+
+            /* Always treat pol.created_by_column (if set) as implicitly immutable */
+            if (pol.has_created_by_column && strcmp(col_name, pol.created_by_column) == 0)
+            {
+                ereport(ERROR,
+                        (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                         errmsg("ambit: created_by column \"%s\" on \"%s\" is immutable",
                                 col_name, RelationGetRelationName(rel))));
             }
 
@@ -2095,6 +2191,7 @@ ambit_action_grant(PG_FUNCTION_ARGS)
     TimestampTz   expires_at = 0;
     bool          has_valid_from = false;
     TimestampTz   valid_from = 0;
+    char         *require_same_ancestor_type = NULL;
     AmbitSysCtx   sys_ctx;
     Datum         result_datum = (Datum) 0;
     MemoryContext caller_cxt = CurrentMemoryContext;
@@ -2116,6 +2213,15 @@ ambit_action_grant(PG_FUNCTION_ARGS)
     {
         valid_from = PG_GETARG_TIMESTAMPTZ(4);
         has_valid_from = true;
+    }
+    if (PG_NARGS() >= 6 && !PG_ARGISNULL(5))
+    {
+        require_same_ancestor_type = text_to_cstring(PG_GETARG_TEXT_PP(5));
+        if (require_same_ancestor_type[0] == '\0')
+        {
+            pfree(require_same_ancestor_type);
+            require_same_ancestor_type = NULL;
+        }
     }
 
     if (!(ambit_active_action_allows_catalog_ops() &&
@@ -2164,6 +2270,82 @@ ambit_action_grant(PG_FUNCTION_ARGS)
             ereport(ERROR,
                     (errcode(ERRCODE_FOREIGN_KEY_VIOLATION),
                      errmsg("ambit.action_grant(): role \"%s\" does not exist", role_key)));
+
+        /* Optional cross-tenant sharing guard: target_principal must hold an active grant on nearest ancestor of given type */
+        if (require_same_ancestor_type != NULL)
+        {
+            char anc_id[AMBIT_MAX_PRINCIPAL_LEN];
+            bool anc_found = false;
+
+            ret = SPI_execute_with_args(
+                "SELECT anc.id "
+                "FROM ambit.resources r "
+                "JOIN ambit.resources anc "
+                "  ON anc.tin <= r.tin "
+                " AND anc.tout >= r.tout "
+                " AND anc.is_active "
+                " AND anc.resource_type = $2 "
+                "WHERE r.id = $1 "
+                "ORDER BY (anc.tout - anc.tin) ASC "
+                "LIMIT 1",
+                2,
+                (Oid[2]){TEXTOID, TEXTOID},
+                (Datum[2]){CStringGetTextDatum(resource_id), CStringGetTextDatum(require_same_ancestor_type)},
+                (char[2]){' ', ' '},
+                false, 1);
+
+            if (ret == SPI_OK_SELECT && SPI_processed == 1)
+            {
+                bool  isnull;
+                Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+                if (!isnull)
+                {
+                    char *s = TextDatumGetCString(d);
+                    strlcpy(anc_id, s, sizeof(anc_id));
+                    pfree(s);
+                    anc_found = true;
+                }
+            }
+
+            if (!anc_found)
+            {
+                ereport(ERROR,
+                        (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                         errmsg("ambit: resource %s has no active ancestor of type %s",
+                                resource_id, require_same_ancestor_type)));
+            }
+
+            /* Check direct or transitive active group membership with at least one active, non-expired grant on anc.id */
+            ret = SPI_execute_with_args(
+                "WITH RECURSIVE eff_subjects(id) AS ("
+                "  SELECT p.id FROM ambit.principals p WHERE p.id = $1 AND p.is_active "
+                "  UNION "
+                "  SELECT gm.group_id "
+                "  FROM ambit.group_members gm "
+                "  JOIN eff_subjects es ON es.id = gm.member_id "
+                "  JOIN ambit.principals gp ON gp.id = gm.group_id AND gp.is_active"
+                ") "
+                "SELECT 1 "
+                "FROM ambit.grants g "
+                "JOIN eff_subjects es ON es.id = g.subject_id "
+                "WHERE g.resource_id = $2 "
+                "  AND (g.valid_from IS NULL OR g.valid_from <= pg_catalog.now()) "
+                "  AND (g.valid_until IS NULL OR g.valid_until > pg_catalog.now()) "
+                "LIMIT 1",
+                2,
+                (Oid[2]){TEXTOID, TEXTOID},
+                (Datum[2]){CStringGetTextDatum(target_principal), CStringGetTextDatum(anc_id)},
+                (char[2]){' ', ' '},
+                false, 1);
+
+            if (ret != SPI_OK_SELECT || SPI_processed != 1)
+            {
+                ereport(ERROR,
+                        (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                         errmsg("ambit: target principal %s does not belong to %s %s",
+                                target_principal, require_same_ancestor_type, anc_id)));
+            }
+        }
 
         gvals[0] = CStringGetTextDatum(target_principal);
         gvals[1] = CStringGetTextDatum(role_key);
@@ -2256,6 +2438,7 @@ ambit_action_grant(PG_FUNCTION_ARGS)
     pfree(resource_id);
     pfree(target_principal);
     pfree(role_key);
+    if (require_same_ancestor_type) pfree(require_same_ancestor_type);
 
     PG_RETURN_DATUM(result_datum);
 }
