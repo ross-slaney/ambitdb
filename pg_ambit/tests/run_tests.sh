@@ -1206,11 +1206,11 @@ expect_sql_val "Self-type ancestor guard (resource_id IS org:a, ancestor_type='o
 expect_sql_err "Self-type ancestor guard (resource_id IS org:a, ancestor_type='org') REJECTS cross-tenant user:bob (42501)" test_05 adv_alice \
     "SELECT ambit.run('list.share_guarded', '{\"resource_id\":\"org:a\",\"target_principal\":\"user:bob\",\"role_key\":\"list_viewer\",\"ancestor_type\":\"org\"}'::jsonb);" "42501"
 
-# 5.22 Live 1.0 DB Compatibility (before UPDATE) + Clean 1.0 -> 1.1 Upgrade Path
+# 5.22 Live 1.0 DB Compatibility (before UPDATE) + Clean 1.0 -> 1.1 -> 1.2 Upgrade Path
 echo ""
-echo "=== Test 5.22: Live 1.0 Compatibility & pg_ambit 1.0 -> 1.1 Upgrade ==="
-expect_sql_val "ambit_template pre-installs pg_ambit version 1.1" test_05 postgres \
-    "SELECT extversion FROM pg_extension WHERE extname = 'pg_ambit';" "1.1"
+echo "=== Test 5.22: Live 1.0 Compatibility & pg_ambit 1.0 -> 1.1 -> 1.2 Upgrade ==="
+expect_sql_val "ambit_template pre-installs pg_ambit version 1.2" test_05 postgres \
+    "SELECT extversion FROM pg_extension WHERE extname = 'pg_ambit';" "1.2"
 
 run_psql postgres postgres -c "CREATE DATABASE test_upgrade;" >/dev/null
 expect_sql_ok "Install pg_ambit VERSION '1.0' on fresh DB" test_upgrade postgres \
@@ -1308,6 +1308,11 @@ expect_sql_val "Legacy pre-0.3.0 1.0 -> 1.1 upgrade reaches version 1.1 with all
     "SELECT extversion FROM pg_extension WHERE extname = 'pg_ambit';" "1.1"
 expect_sql_val "Legacy 1.0 -> 1.1 catalog/function/ACL parity matches fresh 1.1" test_upgrade_legacy postgres \
     "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'ambit' AND p.proname IN ('action_grant', 'can_batch', 'enable_postgrest', 'define_role', 'is_owner', 'protect_table');" "6"
+
+expect_sql_ok "ALTER EXTENSION pg_ambit UPDATE TO '1.2' succeeds cleanly" test_upgrade postgres \
+    "ALTER EXTENSION pg_ambit UPDATE TO '1.2';"
+expect_sql_val "Upgraded 1.2 DB registers GiST sortsupport (proc 11) and custom @> restrict estimator" test_upgrade postgres \
+    "SELECT (SELECT count(*) FROM pg_amproc p JOIN pg_opfamily f ON f.oid = p.amprocfamily WHERE f.opfname = 'ambit_key_ops' AND p.amprocnum = 11) = 1 AND (SELECT oprrest::regproc::text FROM pg_operator WHERE oprname = '@>' AND oprleft = 'ambit.ambit_key'::regtype) = 'ambit_sys.key_matches_restrict';" "t"
 
 if [ "$ONLY_TEST5" != "1" ] && [ "${AMBIT_SKIP_POSTGREST:-0}" != "1" ]; then
     if AMBIT_IMAGE="$IMAGE" bash "$TESTS_DIR/06_postgrest_integration.sh"; then

@@ -1,5 +1,5 @@
 comment = 'AmbitDB: Native PostgreSQL hierarchical authorization engine and subtree-aware GiST index'
-default_version = '1.1'
+default_version = '1.2'
 module_pathname = '$libdir/pg_ambit'
 relocatable = false
 superuser = true
