@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>AmbitDb.EntityFrameworkCore</PackageId>
-    <Version>0.4.0</Version>
+    <Version>0.5.0</Version>
     <Authors>Ross Slaney</Authors>
     <Company>Genius Technology, Inc.</Company>
     <Copyright>Copyright (c) 2026 Genius Technology, Inc.</Copyright>
