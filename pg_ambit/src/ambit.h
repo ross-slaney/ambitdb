@@ -162,10 +162,19 @@ typedef struct AmbitSysCtx
  * Cross-module C APIs
  * ============================================================================ */
 
+/* GiST internal pruning modes (PGC_SUSET GUC ambit.gist_prune_mode for ablation) */
+typedef enum AmbitGistPruneMode
+{
+    AMBIT_PRUNE_FULL       = 0,
+    AMBIT_PRUNE_EULER_ONLY = 1,
+    AMBIT_PRUNE_SORT_ONLY  = 2
+} AmbitGistPruneMode;
+
 /* pg_ambit.c */
 extern int  ambit_max_statement_timeout_ms;
 extern int  ambit_max_work_mem_kb;
 extern bool ambit_enforce_limits;
+extern int  ambit_gist_prune_mode;
 
 extern void ambit_push_update_frame(Oid relid, const Bitmapset *updated_cols);
 extern void ambit_pop_update_frame(void);

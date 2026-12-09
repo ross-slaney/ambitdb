@@ -141,6 +141,35 @@ ambit_intervals_xact_reset(void)
  * Pure C Interval Algebra
  * ============================================================================ */
 static int
+cmp_uint64(const void *a, const void *b)
+{
+    uint64 ua = *(const uint64 *) a;
+    uint64 ub = *(const uint64 *) b;
+
+    if (ua < ub) return -1;
+    if (ua > ub) return 1;
+    return 0;
+}
+
+static uint32
+ambit_u64_dedup_sorted(uint64 *vals, uint32 n)
+{
+    uint32 out = 0;
+    uint32 i;
+
+    if (n <= 1)
+        return n;
+
+    qsort(vals, n, sizeof(uint64), cmp_uint64);
+    for (i = 0; i < n; i++)
+    {
+        if (out == 0 || vals[i] != vals[out - 1])
+            vals[out++] = vals[i];
+    }
+    return out;
+}
+
+static int
 cmp_interval(const void *a, const void *b)
 {
     const AmbitInterval *ia = (const AmbitInterval *) a;
@@ -357,12 +386,18 @@ ambit_compute_auth_set(const char *principal_id,
         uint32        sc_cnt = 0;
         bool          scope_empty = false;
         uint64        scope_lo = 1, scope_hi = (uint64) AMBIT_MAX_TIN;
+        char          scope_res_type[AMBIT_MAX_PRINCIPAL_LEN] = {0};
+        bool          scope_has_parent = false;
+        uint64        scope_parent_tin = 0;
         bool          has_scope = (scope_key[0] != '\0');
+        char          target_type[AMBIT_MAX_PRINCIPAL_LEN] = {0};
+        bool          has_target_type = false;
+        bool          target_is_leaf_type = false;
 
         if (SPI_connect() != SPI_OK_CONNECT)
             elog(ERROR, "ambit: SPI_connect failed in compute_auth_set");
 
-        /* Optional db_roles allowed_scope_resource_id */
+        /* Optional db_roles allowed_scope_resource_id (including type & parent_tin for ancestor-only Bloom) */
         if (has_scope)
         {
             Oid   stypes[1] = {TEXTOID};
@@ -370,7 +405,10 @@ ambit_compute_auth_set(const char *principal_id,
             char  snulls[1] = {' '};
 
             ret = SPI_execute_with_args(
-                "SELECT tin, tout, is_active FROM ambit.resources WHERE id = $1",
+                "SELECT r.tin, r.tout, r.is_active, r.resource_type, pr.tin "
+                "FROM ambit.resources r "
+                "LEFT JOIN ambit.resources pr ON pr.id = r.parent_id "
+                "WHERE r.id = $1",
                 1, stypes, svals, snulls, false, 1);
             if (ret != SPI_OK_SELECT || SPI_processed != 1)
             {
@@ -387,21 +425,86 @@ ambit_compute_auth_set(const char *principal_id,
                 }
                 else
                 {
+                    Datum d;
                     scope_lo = (uint64) DatumGetInt64(
                         SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
                     scope_hi = (uint64) DatumGetInt64(
                         SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull));
+                    d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 4, &isnull);
+                    if (!isnull)
+                    {
+                        char *s = TextDatumGetCString(d);
+                        strlcpy(scope_res_type, s, sizeof(scope_res_type));
+                        pfree(s);
+                    }
+                    d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 5, &isnull);
+                    if (!isnull)
+                    {
+                        scope_has_parent = true;
+                        scope_parent_tin = (uint64) DatumGetInt64(d);
+                    }
                 }
             }
         }
 
         if (!scope_empty)
         {
+            Oid   ptypes[1] = {TEXTOID};
+            Datum pvals[1] = {CStringGetTextDatum(permission_id)};
+            char  pnulls[1] = {' '};
             Oid   etypes[1] = {TEXTOID};
             Datum evals[1] = {CStringGetTextDatum(principal_id)};
             char  enulls[1] = {' '};
             bool  eff_isnull = true;
             Datum eff_arr = (Datum) 0;
+
+            /* Resolve target resource_type for permission_id (for exact ancestor-only Bloom probes) */
+            ret = SPI_execute_with_args(
+                "SELECT p.resource_type, "
+                "       CASE WHEN p.resource_type IS NULL THEN false "
+                "            ELSE NOT EXISTS (SELECT 1 FROM ambit.resource_types child "
+                "                             WHERE p.resource_type = ANY(child.allowed_parents)) END "
+                "FROM ambit.permissions p WHERE p.id = $1",
+                1, ptypes, pvals, pnulls, true, 1);
+            if (ret == SPI_OK_SELECT && SPI_processed == 1)
+            {
+                bool  isnull;
+                Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+                if (!isnull)
+                {
+                    char *s = TextDatumGetCString(d);
+                    strlcpy(target_type, s, sizeof(target_type));
+                    pfree(s);
+                    has_target_type = (target_type[0] != '\0');
+                    target_is_leaf_type = DatumGetBool(
+                        SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull));
+                }
+            }
+
+            if (!has_target_type)
+            {
+                ret = SPI_execute_with_args(
+                    "SELECT tp.resource_type, "
+                    "       NOT EXISTS (SELECT 1 FROM ambit.resource_types child "
+                    "                   WHERE tp.resource_type = ANY(child.allowed_parents)) "
+                    "FROM (SELECT DISTINCT resource_type FROM ambit.table_policies "
+                    "      WHERE select_permission = $1) tp",
+                    1, ptypes, pvals, pnulls, true, 2);
+                if (ret == SPI_OK_SELECT && SPI_processed == 1)
+                {
+                    bool  isnull;
+                    Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+                    if (!isnull)
+                    {
+                        char *s = TextDatumGetCString(d);
+                        strlcpy(target_type, s, sizeof(target_type));
+                        pfree(s);
+                        has_target_type = (target_type[0] != '\0');
+                        target_is_leaf_type = DatumGetBool(
+                            SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull));
+                    }
+                }
+            }
 
             /* Step 1: materialize active subject + group array so planner has exact cardinality */
             ret = SPI_execute_with_args(
@@ -432,13 +535,14 @@ ambit_compute_auth_set(const char *principal_id,
                 Datum gvals[2] = {eff_arr, CStringGetTextDatum(permission_id)};
                 char  gnulls[2] = {' ', ' '};
 
-                /* Step 2: indexed lookup on ambit.grants -> ambit.resources PK */
+                /* Step 2: indexed lookup on ambit.grants -> ambit.resources + parent_tin */
                 ret = SPI_execute_with_args(
-                    "SELECT r.tin, r.tout "
+                    "SELECT r.tin, r.tout, r.resource_type, pr.tin "
                     "FROM ambit.grants g "
                     "JOIN ambit.role_permissions rp "
                     "  ON rp.role_id = g.role_id AND rp.permission_id = $2 "
                     "JOIN ambit.resources r ON r.id = g.resource_id "
+                    "LEFT JOIN ambit.resources pr ON pr.id = r.parent_id "
                     "WHERE g.subject_id = ANY($1) "
                     "  AND (g.valid_from IS NULL OR g.valid_from <= pg_catalog.now()) "
                     "  AND (g.valid_until IS NULL OR g.valid_until > pg_catalog.now()) "
@@ -459,7 +563,7 @@ ambit_compute_auth_set(const char *principal_id,
                 uint32 kept = 0;
 
                 G = (AmbitInterval *) palloc(sizeof(AmbitInterval) * SPI_processed);
-                scopes = (uint64 *) palloc(sizeof(uint64) * SPI_processed);
+                scopes = (uint64 *) palloc(sizeof(uint64) * (SPI_processed * 2 + 2));
 
                 for (row = 0; row < SPI_processed; row++)
                 {
@@ -468,29 +572,70 @@ ambit_compute_auth_set(const char *principal_id,
                         SPI_getbinval(SPI_tuptable->vals[row], SPI_tuptable->tupdesc, 1, &isnull));
                     uint64 t_out = (uint64) DatumGetInt64(
                         SPI_getbinval(SPI_tuptable->vals[row], SPI_tuptable->tupdesc, 2, &isnull));
+                    Datum  d_type = SPI_getbinval(SPI_tuptable->vals[row], SPI_tuptable->tupdesc, 3, &isnull);
+                    char  *r_type_str = isnull ? NULL : TextDatumGetCString(d_type);
+                    bool   pt_isnull = true;
+                    Datum  d_ptin = SPI_getbinval(SPI_tuptable->vals[row], SPI_tuptable->tupdesc, 4, &pt_isnull);
+                    bool   eff_has_parent = !pt_isnull;
+                    uint64 eff_parent_tin = eff_has_parent ? (uint64) DatumGetInt64(d_ptin) : 0;
+                    const char *eff_type = r_type_str ? r_type_str : "";
 
                     if (has_scope)
                     {
                         /* Intersect with allowed_scope */
                         if (t_out < scope_lo || t_in > scope_hi)
+                        {
+                            if (r_type_str) pfree(r_type_str);
                             continue;
+                        }
                         if (t_in < scope_lo)
+                        {
                             t_in = scope_lo;
+                            eff_type = scope_res_type;
+                            eff_has_parent = scope_has_parent;
+                            eff_parent_tin = scope_parent_tin;
+                        }
                         if (t_out > scope_hi)
                             t_out = scope_hi;
                     }
 
                     /* Skip nested redundant grants (already sorted by tin ASC, tout DESC) */
                     if (kept > 0 && t_out <= G[kept - 1].hi)
+                    {
+                        if (r_type_str) pfree(r_type_str);
                         continue;
+                    }
 
                     G[kept].lo = t_in;
                     G[kept].hi = t_out;
-                    scopes[sc_cnt++] = t_in;
+
+                    /*
+                     * Derive exact zero-false-negative ancestor-only Bloom probe(s):
+                     *  - Strict ancestor type (eff_type != target_type): probe t_in only
+                     *  - Same type as target & strict leaf type: probe parent_tin (or t_in if root)
+                     *  - Same type & non-leaf (self-referential) or unknown type: probe both
+                     */
+                    if (has_target_type && strcmp(eff_type, target_type) != 0)
+                    {
+                        scopes[sc_cnt++] = t_in;
+                    }
+                    else if (has_target_type && target_is_leaf_type)
+                    {
+                        scopes[sc_cnt++] = eff_has_parent ? eff_parent_tin : t_in;
+                    }
+                    else
+                    {
+                        scopes[sc_cnt++] = t_in;
+                        if (eff_has_parent)
+                            scopes[sc_cnt++] = eff_parent_tin;
+                    }
+
+                    if (r_type_str) pfree(r_type_str);
                     kept++;
                 }
 
                 nG = kept;
+                sc_cnt = ambit_u64_dedup_sorted(scopes, sc_cnt);
             }
         }
 
