@@ -65,6 +65,7 @@ static bool          g_cached_role_valid = false;
 PG_FUNCTION_INFO_V1(ambit_set_principal);
 PG_FUNCTION_INFO_V1(ambit_current_principal);
 PG_FUNCTION_INFO_V1(ambit_is_owner);
+PG_FUNCTION_INFO_V1(ambit_is_refreshing_keys_sql);
 
 bool
 ambit_extension_installed(void)
@@ -165,7 +166,10 @@ ambit_principal_subxact_callback(SubXactEvent event,
         }
 
         if (restored)
+        {
             ambit_intervals_xact_reset();
+            ambit_policy_xact_reset();
+        }
 
         g_cached_role_valid = false;
     }
@@ -652,8 +656,9 @@ ambit_set_principal(PG_FUNCTION_ARGS)
     strlcpy(g_delegate_principal, pid_str, sizeof(g_delegate_principal));
     g_delegate_principal_set = true;
 
-    /* Invalidate auth interval cache since active principal changed */
+    /* Invalidate auth interval & policy caches since active principal changed */
     ambit_intervals_xact_reset();
+    ambit_policy_xact_reset();
 
     pfree(pid_str);
     PG_RETURN_VOID();
@@ -690,4 +695,10 @@ ambit_is_owner(PG_FUNCTION_ARGS)
     match = (strcmp(principal, owner_id) == 0);
     pfree(owner_id);
     PG_RETURN_BOOL(match);
+}
+
+Datum
+ambit_is_refreshing_keys_sql(PG_FUNCTION_ARGS)
+{
+    PG_RETURN_BOOL(g_refreshing_keys);
 }

@@ -19,6 +19,13 @@ LANGUAGE C IMMUTABLE STRICT;
 
 REVOKE ALL ON FUNCTION ambit_sys.gist_sortsupport(internal) FROM PUBLIC;
 
+CREATE OR REPLACE FUNCTION ambit_sys.is_refreshing_keys()
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'ambit_is_refreshing_keys_sql'
+LANGUAGE C VOLATILE;
+
+REVOKE ALL ON FUNCTION ambit_sys.is_refreshing_keys() FROM PUBLIC;
+
 DO $$
 BEGIN
     IF NOT EXISTS (

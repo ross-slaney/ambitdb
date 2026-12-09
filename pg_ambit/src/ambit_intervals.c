@@ -41,12 +41,100 @@ typedef struct AmbitAuthCacheEntry
 static AmbitAuthCacheEntry g_auth_cache[AMBIT_AUTH_CACHE_SLOTS];
 static int                 g_auth_cache_next = 0;
 
+/* ============================================================================
+ * Per-transaction tree write/ancestor caches (cleared on commit/abort/subxact/move)
+ * ============================================================================ */
+#define AMBIT_LOCK_NS_PARENT      1634558569
+#define AMBIT_LOCK_NS_TREE        1634558570
+#define AMBIT_ANC_CACHE_SLOTS     32
+#define AMBIT_GAP_CACHE_SLOTS     16
+#define AMBIT_TYPE_CACHE_SLOTS    16
+#define AMBIT_RES_TIN_CACHE_SLOTS 32
+
+typedef struct AmbitAncCacheEntry
+{
+    bool          valid;
+    TransactionId xid;
+    char          resource_id[AMBIT_MAX_PRINCIPAL_LEN];
+    uint64        tin;
+    int           n_anc;
+    bool          truncated;
+    uint64        anc_tins[AMBIT_MAX_ANCESTORS];
+} AmbitAncCacheEntry;
+
+typedef struct AmbitLastCreatedRes
+{
+    bool          valid;
+    TransactionId xid;
+    char          res_id[AMBIT_MAX_PRINCIPAL_LEN];
+    char          parent_id[AMBIT_MAX_PRINCIPAL_LEN];
+    bool          has_parent;
+    uint64        tin;
+} AmbitLastCreatedRes;
+
+typedef struct AmbitParentGapCacheEntry
+{
+    bool          valid;
+    TransactionId xid;
+    char          parent_id[AMBIT_MAX_PRINCIPAL_LEN]; /* "" for NULL root */
+    bool          has_parent;
+    int64         p_tin;
+    int64         p_tout;
+    int64         max_tout;
+    char          parent_type[AMBIT_MAX_PRINCIPAL_LEN];
+} AmbitParentGapCacheEntry;
+
+typedef struct AmbitTypeEdgeCacheEntry
+{
+    bool          valid;
+    TransactionId xid;
+    CommandId     cid;
+    char          resource_type[AMBIT_MAX_PRINCIPAL_LEN];
+    char          parent_type[AMBIT_MAX_PRINCIPAL_LEN];
+    bool          is_leaf_type;
+} AmbitTypeEdgeCacheEntry;
+
+typedef struct AmbitResTinCacheEntry
+{
+    bool          valid;
+    TransactionId xid;
+    CommandId     cid;
+    char          resource_id[AMBIT_MAX_PRINCIPAL_LEN];
+    bool          found;
+    uint64        tin;
+} AmbitResTinCacheEntry;
+
+static AmbitAncCacheEntry       g_anc_cache[AMBIT_ANC_CACHE_SLOTS];
+static int                      g_anc_cache_next = 0;
+static AmbitLastCreatedRes      g_last_created;
+static AmbitParentGapCacheEntry g_gap_cache[AMBIT_GAP_CACHE_SLOTS];
+static int                      g_gap_cache_next = 0;
+static AmbitTypeEdgeCacheEntry  g_type_edge_cache[AMBIT_TYPE_CACHE_SLOTS];
+static int                      g_type_edge_next = 0;
+static AmbitResTinCacheEntry    g_res_tin_cache[AMBIT_RES_TIN_CACHE_SLOTS];
+static int                      g_res_tin_next = 0;
+
+static void
+ambit_invalidate_tree_caches(void)
+{
+    memset(g_anc_cache, 0, sizeof(g_anc_cache));
+    g_anc_cache_next = 0;
+    memset(&g_last_created, 0, sizeof(g_last_created));
+    memset(g_gap_cache, 0, sizeof(g_gap_cache));
+    g_gap_cache_next = 0;
+    memset(g_type_edge_cache, 0, sizeof(g_type_edge_cache));
+    g_type_edge_next = 0;
+    memset(g_res_tin_cache, 0, sizeof(g_res_tin_cache));
+    g_res_tin_next = 0;
+}
+
 void
 ambit_intervals_xact_reset(void)
 {
     /* Memory allocated in TopTransactionContext is freed by Postgres at xact end */
     memset(g_auth_cache, 0, sizeof(g_auth_cache));
     g_auth_cache_next = 0;
+    ambit_invalidate_tree_caches();
 }
 
 /* ============================================================================
@@ -511,10 +599,14 @@ ambit_can_c(const char *principal_id, bool is_admin,
             const char *allowed_scope,
             const char *permission_id, const char *resource_id)
 {
-    AmbitAuthSet auth;
-    uint64       res_tin = 0;
-    bool         found = false;
-    AmbitSysCtx  sys_ctx;
+    AmbitAuthSet  auth;
+    uint64        res_tin = 0;
+    bool          found = false;
+    bool          cache_hit = false;
+    TransactionId cur_xid = GetTopTransactionIdIfAny();
+    CommandId     cur_cid = GetCurrentCommandId(false);
+    AmbitSysCtx   sys_ctx;
+    int           i;
 
     if (is_admin)
         return true;
@@ -526,38 +618,65 @@ ambit_can_c(const char *principal_id, bool is_admin,
     if (auth.n_intervals == 0)
         return false;
 
-    ambit_sys_enter(&sys_ctx);
-    PG_TRY();
+    for (i = 0; i < AMBIT_RES_TIN_CACHE_SLOTS; i++)
     {
-        Oid   argtypes[1] = {TEXTOID};
-        Datum argvals[1] = {CStringGetTextDatum(resource_id)};
-        char  argnulls[1] = {' '};
-        int   ret;
-
-        if (SPI_connect() != SPI_OK_CONNECT)
-            elog(ERROR, "ambit: SPI_connect failed in ambit_can_c");
-
-        ret = SPI_execute_with_args(
-            "SELECT tin FROM ambit.resources WHERE id = $1",
-            1, argtypes, argvals, argnulls, false, 1);
-
-        if (ret == SPI_OK_SELECT && SPI_processed == 1)
+        AmbitResTinCacheEntry *e = &g_res_tin_cache[i];
+        if (e->valid && e->xid == cur_xid && e->cid == cur_cid &&
+            strcmp(e->resource_id, resource_id) == 0)
         {
-            bool isnull;
-            Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
-            if (!isnull)
-            {
-                res_tin = (uint64) DatumGetInt64(d);
-                found = true;
-            }
+            found = e->found;
+            res_tin = e->tin;
+            cache_hit = true;
+            break;
         }
-        SPI_finish();
     }
-    PG_FINALLY();
+
+    if (!cache_hit)
     {
-        ambit_sys_exit(&sys_ctx);
+        ambit_sys_enter(&sys_ctx);
+        PG_TRY();
+        {
+            Oid   argtypes[1] = {TEXTOID};
+            Datum argvals[1] = {CStringGetTextDatum(resource_id)};
+            char  argnulls[1] = {' '};
+            int   ret;
+
+            if (SPI_connect() != SPI_OK_CONNECT)
+                elog(ERROR, "ambit: SPI_connect failed in ambit_can_c");
+
+            ret = SPI_execute_with_args(
+                "SELECT tin FROM ambit.resources WHERE id = $1",
+                1, argtypes, argvals, argnulls, false, 1);
+
+            if (ret == SPI_OK_SELECT && SPI_processed == 1)
+            {
+                bool isnull;
+                Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+                if (!isnull)
+                {
+                    res_tin = (uint64) DatumGetInt64(d);
+                    found = true;
+                }
+            }
+            SPI_finish();
+        }
+        PG_FINALLY();
+        {
+            ambit_sys_exit(&sys_ctx);
+        }
+        PG_END_TRY();
+
+        {
+            AmbitResTinCacheEntry *slot = &g_res_tin_cache[g_res_tin_next];
+            g_res_tin_next = (g_res_tin_next + 1) % AMBIT_RES_TIN_CACHE_SLOTS;
+            slot->valid = true;
+            slot->xid = cur_xid;
+            slot->cid = cur_cid;
+            strlcpy(slot->resource_id, resource_id, sizeof(slot->resource_id));
+            slot->found = found;
+            slot->tin = res_tin;
+        }
     }
-    PG_END_TRY();
 
     if (!found)
         return false;
@@ -707,14 +826,14 @@ ambit_accessible(PG_FUNCTION_ARGS)
 }
 
 /* ============================================================================
- * Ancestor tin lookup for GiST leaf construction
+ * Ancestor tin lookup for GiST leaf construction (with per-tx C cache)
  * ============================================================================ */
-int
-ambit_get_resource_ancestors(const char *resource_id,
-                             uint64 *out_tin,
-                             uint64 *out_anc_tins,
-                             int max_anc,
-                             bool *out_truncated)
+static int
+ambit_fetch_ancestors_uncached(const char *resource_id,
+                               uint64 *out_tin,
+                               uint64 *out_anc_tins,
+                               int max_anc,
+                               bool *out_truncated)
 {
     AmbitSysCtx sys_ctx;
     int         count = 0;
@@ -725,10 +844,10 @@ ambit_get_resource_ancestors(const char *resource_id,
     ambit_sys_enter(&sys_ctx);
     PG_TRY();
     {
-        Oid   argtypes[1] = {TEXTOID};
-        Datum argvals[1] = {CStringGetTextDatum(resource_id)};
-        char  argnulls[1] = {' '};
-        int   ret;
+        Oid    argtypes[1] = {TEXTOID};
+        Datum  argvals[1] = {CStringGetTextDatum(resource_id)};
+        char   argnulls[1] = {' '};
+        int    ret;
         uint64 row;
 
         if (SPI_connect() != SPI_OK_CONNECT)
@@ -773,6 +892,120 @@ ambit_get_resource_ancestors(const char *resource_id,
     PG_END_TRY();
 
     return count;
+}
+
+static const AmbitAncCacheEntry *
+ambit_get_or_load_anc_cache(TransactionId cur_xid, const char *resource_id)
+{
+    int                i;
+    uint64             tin = 0;
+    uint64             anc[AMBIT_MAX_ANCESTORS];
+    bool               trunc = false;
+    int                n_anc;
+    AmbitAncCacheEntry *slot;
+
+    if (cur_xid != InvalidTransactionId)
+    {
+        for (i = 0; i < AMBIT_ANC_CACHE_SLOTS; i++)
+        {
+            if (g_anc_cache[i].valid &&
+                g_anc_cache[i].xid == cur_xid &&
+                strcmp(g_anc_cache[i].resource_id, resource_id) == 0)
+            {
+                return &g_anc_cache[i];
+            }
+        }
+    }
+
+    n_anc = ambit_fetch_ancestors_uncached(resource_id, &tin, anc, AMBIT_MAX_ANCESTORS, &trunc);
+
+    slot = &g_anc_cache[g_anc_cache_next];
+    g_anc_cache_next = (g_anc_cache_next + 1) % AMBIT_ANC_CACHE_SLOTS;
+    slot->valid = (cur_xid != InvalidTransactionId);
+    slot->xid = cur_xid;
+    strlcpy(slot->resource_id, resource_id, sizeof(slot->resource_id));
+    slot->tin = tin;
+    slot->n_anc = n_anc;
+    slot->truncated = trunc;
+    memcpy(slot->anc_tins, anc, (size_t) n_anc * sizeof(uint64));
+    return slot;
+}
+
+int
+ambit_get_resource_ancestors(const char *resource_id,
+                             uint64 *out_tin,
+                             uint64 *out_anc_tins,
+                             int max_anc,
+                             bool *out_truncated)
+{
+    TransactionId cur_xid = GetTopTransactionIdIfAny();
+    int           i;
+
+    *out_tin = 0;
+    *out_truncated = false;
+
+    /* Fast zero-SPI path for a resource just inserted by ambit_create_resource_c() */
+    if (cur_xid != InvalidTransactionId &&
+        g_last_created.valid &&
+        g_last_created.xid == cur_xid &&
+        strcmp(g_last_created.res_id, resource_id) == 0)
+    {
+        *out_tin = g_last_created.tin;
+        if (!g_last_created.has_parent)
+        {
+            if (max_anc >= 1)
+            {
+                out_anc_tins[0] = g_last_created.tin;
+                return 1;
+            }
+            *out_truncated = true;
+            return 0;
+        }
+        else
+        {
+            const AmbitAncCacheEntry *parent_ent =
+                ambit_get_or_load_anc_cache(cur_xid, g_last_created.parent_id);
+            int count = 0;
+            int k;
+
+            if (count < max_anc)
+                out_anc_tins[count++] = g_last_created.tin;
+            else
+                *out_truncated = true;
+
+            for (k = 0; k < parent_ent->n_anc; k++)
+            {
+                if (count < max_anc)
+                    out_anc_tins[count++] = parent_ent->anc_tins[k];
+                else
+                    *out_truncated = true;
+            }
+            if (parent_ent->truncated)
+                *out_truncated = true;
+            return count;
+        }
+    }
+
+    /* Check per-tx direct cache */
+    if (cur_xid != InvalidTransactionId)
+    {
+        for (i = 0; i < AMBIT_ANC_CACHE_SLOTS; i++)
+        {
+            const AmbitAncCacheEntry *e = &g_anc_cache[i];
+            if (e->valid && e->xid == cur_xid &&
+                strcmp(e->resource_id, resource_id) == 0)
+            {
+                int count = (e->n_anc < max_anc) ? e->n_anc : max_anc;
+                *out_tin = e->tin;
+                memcpy(out_anc_tins, e->anc_tins, (size_t) count * sizeof(uint64));
+                *out_truncated = e->truncated || (e->n_anc > max_anc);
+                return count;
+            }
+        }
+    }
+
+    return ambit_fetch_ancestors_uncached(resource_id, out_tin, out_anc_tins,
+                                          max_anc, out_truncated);
 }
 
 /* ============================================================================
@@ -1019,6 +1252,7 @@ ambit_assign_euler_dfs(const char *root_id, int64 range_lo, int64 range_hi)
             elog(ERROR, "ambit: bulk Euler UPDATE failed");
 
         ambit_bump_tree_version();
+        ambit_invalidate_tree_caches();
     }
     PG_FINALLY();
     {
@@ -1085,18 +1319,55 @@ ambit_refresh_sort_indexes_for_subtree(uint64 sub_tin, uint64 sub_tout)
                 Oid            atypes[2] = {INT8OID, INT8OID};
                 Datum          avals[2] = {Int64GetDatum((int64) sub_tin), Int64GetDatum((int64) sub_tout)};
                 char           anulls[2] = {' ', ' '};
+                bool           is_subtree = (sub_tin > 0 || sub_tout < (uint64) AMBIT_MAX_TIN);
+
+                /*
+                 * For localized subtree moves/respaces, PostgreSQL cannot estimate
+                 * the cardinality of recursive CTE _sub and may choose a full table
+                 * sequential scan on the target table. Prefer the unique resource_id
+                 * index (restored automatically by ambit_sys_exit's GUC nest level).
+                 */
+                if (is_subtree)
+                    SPI_execute("SET LOCAL enable_seqscan = off", false, 0);
 
                 initStringInfo(&sql);
                 appendStringInfo(&sql,
+                    "WITH RECURSIVE "
+                    "_roots AS ("
+                    "  SELECT r.id, r.parent_id, r.tin "
+                    "  FROM ambit.resources r "
+                    "  WHERE r.tin >= $1 AND r.tin <= $2 AND r.tout <= $2 "
+                    "    AND (r.parent_id IS NULL OR NOT EXISTS ("
+                    "      SELECT 1 FROM ambit.resources p "
+                    "      WHERE p.id = r.parent_id AND p.tin >= $1 AND p.tin <= $2 AND p.tout <= $2"
+                    "    ))"
+                    "), "
+                    "_up(_root_id, _cur_parent, _anc_tins, _depth) AS ("
+                    "  SELECT r.id, r.parent_id, ARRAY[r.tin], 1 FROM _roots r "
+                    "  UNION ALL "
+                    "  SELECT u._root_id, p.parent_id, (u._anc_tins || p.tin)[1:16], u._depth + 1 "
+                    "  FROM _up u JOIN ambit.resources p ON p.id = u._cur_parent "
+                    "  WHERE u._depth < 16"
+                    "), "
+                    "_root_anc AS ("
+                    "  SELECT DISTINCT ON (_root_id) _root_id, _anc_tins "
+                    "  FROM _up ORDER BY _root_id, _depth DESC"
+                    "), "
+                    "_sub(_res_id, _tin, _anc_tins) AS ("
+                    "  SELECT r.id, r.tin, ra._anc_tins "
+                    "  FROM _roots r JOIN _root_anc ra ON ra._root_id = r.id "
+                    "  UNION ALL "
+                    "  SELECT c.id, c.tin, (ARRAY[c.tin] || s._anc_tins)[1:16] "
+                    "  FROM ambit.resources c JOIN _sub s ON c.parent_id = s._res_id"
+                    ") "
                     "UPDATE %s AS t "
-                    "SET %s = ambit.make_key((%s)::double precision, (t.%s)::bigint, t.%s) "
-                    "FROM ambit.resources r "
-                    "WHERE r.id = t.%s AND r.tin >= $1 AND r.tin <= $2",
+                    "SET %s = ambit_sys.pack_key((%s)::double precision, (t.%s)::bigint, _sub._tin, _sub._anc_tins) "
+                    "FROM _sub "
+                    "WHERE _sub._res_id = t.%s",
                     tbls[i],
                     quote_identifier(kcols[i]),
                     sexprs[i],
                     quote_identifier(tcols[i]),
-                    quote_identifier(rcols[i]),
                     quote_identifier(rcols[i]));
 
                 SPI_execute_with_args(sql.data, 2, atypes, avals, anulls, false, 0);
@@ -1122,23 +1393,83 @@ ambit_refresh_all_sort_indexes(void)
 /* ============================================================================
  * Gap Allocation under parent_id (with localized sibling re-spacing fallback)
  * ============================================================================ */
-static void
-ambit_allocate_interval_under(const char *parent_id, int64 min_needed,
-                              int64 *out_tin, int64 *out_tout)
+static inline int64
+ambit_choose_interval_width(int64 parent_span, int64 tail, int64 min_needed, bool is_leaf_type)
 {
-    int64 p_tin = 0;
-    int64 p_tout = AMBIT_MAX_TIN;
-    int64 max_tout = 0;
-    int64 tail;
-    int64 parent_span;
     int64 target;
     int64 width;
-    int   ret;
-    int   attempt;
+
+    if (is_leaf_type && min_needed <= 2)
+        return min_needed;
+
+    target = parent_span / 4096;
+    if (target < min_needed)
+        target = min_needed;
+    width = tail / 64;
+    if (width > target)
+        width = target;
+    if (width < min_needed)
+        width = min_needed;
+    return width;
+}
+
+static void
+ambit_allocate_interval_under(const char *parent_id, int64 min_needed, bool is_leaf_type,
+                              int64 *out_tin, int64 *out_tout,
+                              char *out_parent_type, size_t out_parent_type_len)
+{
+    int64         p_tin = 0;
+    int64         p_tout = AMBIT_MAX_TIN;
+    int64         max_tout = 0;
+    int64         tail;
+    int64         parent_span;
+    int64         width;
+    int           ret;
+    int           attempt;
+    TransactionId cur_xid = GetTopTransactionId();
+    const char   *pkey = (parent_id != NULL) ? parent_id : "";
+    int           i;
+
+    if (out_parent_type && out_parent_type_len > 0)
+        out_parent_type[0] = '\0';
 
     /*
-     * Serialize concurrent Euler interval allocation so two transactions
-     * inserting under the same parent never allocate overlapping (tin, tout).
+     * Fast zero-SPI path: within the same transaction we already hold the
+     * shared tree lock + per-parent exclusive advisory lock for parent_id.
+     */
+    for (i = 0; i < AMBIT_GAP_CACHE_SLOTS; i++)
+    {
+        AmbitParentGapCacheEntry *e = &g_gap_cache[i];
+        if (e->valid && e->xid == cur_xid &&
+            e->has_parent == (parent_id != NULL) &&
+            strcmp(e->parent_id, pkey) == 0)
+        {
+            parent_span = e->p_tout - e->p_tin - 1;
+            tail = (e->p_tout - 1) - e->max_tout;
+            if (tail >= min_needed + 1)
+            {
+                width = ambit_choose_interval_width(parent_span, tail, min_needed, is_leaf_type);
+
+                *out_tin = e->max_tout + 1;
+                *out_tout = *out_tin + width - 1;
+                if (*out_tout >= e->p_tout)
+                    *out_tout = e->p_tout - 1;
+                e->max_tout = *out_tout;
+
+                if (out_parent_type && out_parent_type_len > 0)
+                    strlcpy(out_parent_type, e->parent_type, out_parent_type_len);
+                return;
+            }
+            /* Gap exhausted under this parent: invalidate and fall through to respace */
+            e->valid = false;
+            break;
+        }
+    }
+
+    /*
+     * Acquire shared whole-tree advisory lock (blocks full rebuilds while
+     * allowing parallel inserts across distinct parents) + per-parent exclusive
+     * advisory lock (serializes siblings under the same parent).
      */
     {
         const char *lock_key = (parent_id != NULL) ? parent_id : "__root__";
@@ -1147,16 +1478,15 @@ ambit_allocate_interval_under(const char *parent_id, int64 min_needed,
         char        lnulls[1] = {' '};
 
         SPI_execute_with_args(
-            "SELECT pg_catalog.pg_advisory_xact_lock(1634558569, pg_catalog.hashtext($1))",
+            "SELECT pg_catalog.pg_advisory_xact_lock_shared(1634558570, 0), "
+            "       pg_catalog.pg_advisory_xact_lock(1634558569, pg_catalog.hashtext($1))",
             1, ltypes, lvals, lnulls, false, 1);
-
-        SPI_execute(
-            "SELECT id FROM ambit_sys.state WHERE id = 1 FOR UPDATE",
-            false, 1);
     }
 
     for (attempt = 0; attempt < 2; attempt++)
     {
+        char ptype_buf[AMBIT_MAX_PRINCIPAL_LEN] = {0};
+
         if (parent_id != NULL)
         {
             Oid   atypes[1] = {TEXTOID};
@@ -1165,7 +1495,7 @@ ambit_allocate_interval_under(const char *parent_id, int64 min_needed,
             bool  isnull;
 
             ret = SPI_execute_with_args(
-                "SELECT tin, tout FROM ambit.resources WHERE id = $1",
+                "SELECT tin, tout, resource_type FROM ambit.resources WHERE id = $1",
                 1, atypes, avals, anulls, false, 1);
             if (ret != SPI_OK_SELECT || SPI_processed != 1)
                 ereport(ERROR,
@@ -1174,6 +1504,15 @@ ambit_allocate_interval_under(const char *parent_id, int64 min_needed,
 
             p_tin = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
             p_tout = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull));
+            {
+                Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 3, &isnull);
+                if (!isnull)
+                {
+                    char *s = TextDatumGetCString(d);
+                    strlcpy(ptype_buf, s, sizeof(ptype_buf));
+                    pfree(s);
+                }
+            }
 
             ret = SPI_execute_with_args(
                 "SELECT COALESCE(pg_catalog.max(tout), $2) FROM ambit.resources "
@@ -1201,19 +1540,28 @@ ambit_allocate_interval_under(const char *parent_id, int64 min_needed,
 
         if (tail >= min_needed + 1)
         {
-            target = parent_span / 64;
-            if (target < min_needed)
-                target = min_needed;
-            width = tail / 2;
-            if (width > target)
-                width = target;
-            if (width < min_needed)
-                width = min_needed;
+            AmbitParentGapCacheEntry *slot;
+
+            width = ambit_choose_interval_width(parent_span, tail, min_needed, is_leaf_type);
 
             *out_tin = max_tout + 1;
             *out_tout = *out_tin + width - 1;
             if (*out_tout >= p_tout)
                 *out_tout = p_tout - 1;
+
+            slot = &g_gap_cache[g_gap_cache_next];
+            g_gap_cache_next = (g_gap_cache_next + 1) % AMBIT_GAP_CACHE_SLOTS;
+            slot->valid = true;
+            slot->xid = cur_xid;
+            slot->has_parent = (parent_id != NULL);
+            strlcpy(slot->parent_id, pkey, sizeof(slot->parent_id));
+            slot->p_tin = p_tin;
+            slot->p_tout = p_tout;
+            slot->max_tout = *out_tout;
+            strlcpy(slot->parent_type, ptype_buf, sizeof(slot->parent_type));
+
+            if (out_parent_type && out_parent_type_len > 0)
+                strlcpy(out_parent_type, ptype_buf, out_parent_type_len);
             return;
         }
 
@@ -1239,6 +1587,10 @@ ambit_allocate_interval_under(const char *parent_id, int64 min_needed,
             }
             else
             {
+                SPI_execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(1634558570, 1); "
+                    "SELECT id FROM ambit_sys.state WHERE id = 1 FOR UPDATE",
+                    false, 1);
                 ambit_assign_euler_dfs(NULL, 0, AMBIT_MAX_TIN);
                 ambit_refresh_all_sort_indexes();
             }
@@ -1250,31 +1602,95 @@ ambit_allocate_interval_under(const char *parent_id, int64 min_needed,
              errmsg("ambit: unable to allocate Euler interval under parent")));
 }
 
+static bool
+ambit_type_edge_lookup(TransactionId cur_xid, CommandId cur_cid,
+                       const char *resource_type, const char *parent_type,
+                       bool *out_is_leaf)
+{
+    int i;
+    for (i = 0; i < AMBIT_TYPE_CACHE_SLOTS; i++)
+    {
+        const AmbitTypeEdgeCacheEntry *e = &g_type_edge_cache[i];
+        if (e->valid && e->xid == cur_xid && e->cid == cur_cid &&
+            strcmp(e->resource_type, resource_type) == 0 &&
+            strcmp(e->parent_type, parent_type) == 0)
+        {
+            if (out_is_leaf)
+                *out_is_leaf = e->is_leaf_type;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void
+ambit_type_edge_cache_put(TransactionId cur_xid, CommandId cur_cid,
+                          const char *resource_type, const char *parent_type,
+                          bool is_leaf_type)
+{
+    AmbitTypeEdgeCacheEntry *slot = &g_type_edge_cache[g_type_edge_next];
+    g_type_edge_next = (g_type_edge_next + 1) % AMBIT_TYPE_CACHE_SLOTS;
+    slot->valid = true;
+    slot->xid = cur_xid;
+    slot->cid = cur_cid;
+    strlcpy(slot->resource_type, resource_type, sizeof(slot->resource_type));
+    strlcpy(slot->parent_type, parent_type, sizeof(slot->parent_type));
+    slot->is_leaf_type = is_leaf_type;
+}
+
 void
 ambit_create_resource_c(const char *res_id,
                         const char *parent_id,
                         const char *resource_type,
                         const char *name)
 {
-    AmbitSysCtx sys_ctx;
+    AmbitSysCtx   sys_ctx;
+    TransactionId cur_xid = GetTopTransactionId();
+    CommandId     cur_cid = GetCurrentCommandId(false);
 
     ambit_sys_enter(&sys_ctx);
     PG_TRY();
     {
         int   ret;
         int64 new_tin = 0, new_tout = 0;
+        char  parent_type[AMBIT_MAX_PRINCIPAL_LEN] = {0};
+        bool  is_leaf_type = false;
+        bool  type_validated = false;
 
         if (SPI_connect() != SPI_OK_CONNECT)
             elog(ERROR, "ambit: SPI_connect failed in create_resource_c");
 
-        /* Validate resource_type & allowed_parents */
+        /* Check if we already know parent's type from g_gap_cache + type edge cache */
+        {
+            const char *pkey = (parent_id != NULL) ? parent_id : "";
+            int         i;
+            for (i = 0; i < AMBIT_GAP_CACHE_SLOTS; i++)
+            {
+                const AmbitParentGapCacheEntry *e = &g_gap_cache[i];
+                if (e->valid && e->xid == cur_xid &&
+                    e->has_parent == (parent_id != NULL) &&
+                    strcmp(e->parent_id, pkey) == 0)
+                {
+                    if (ambit_type_edge_lookup(cur_xid, cur_cid, resource_type, e->parent_type, &is_leaf_type))
+                        type_validated = true;
+                    break;
+                }
+            }
+        }
+
+        if (!type_validated)
         {
             Oid   ttypes[1] = {TEXTOID};
             Datum tvals[1] = {CStringGetTextDatum(resource_type)};
             char  tnulls[1] = {' '};
+            bool  isnull;
 
+            /* Validate resource_type exists AND determine whether it is a strict leaf type */
             ret = SPI_execute_with_args(
-                "SELECT allowed_parents FROM ambit.resource_types WHERE id = $1",
+                "SELECT NOT EXISTS ("
+                "  SELECT 1 FROM ambit.resource_types child "
+                "  WHERE $1 = ANY(child.allowed_parents)"
+                ") FROM ambit.resource_types WHERE id = $1",
                 1, ttypes, tvals, tnulls, false, 1);
 
             if (ret != SPI_OK_SELECT || SPI_processed != 1)
@@ -1282,16 +1698,18 @@ ambit_create_resource_c(const char *res_id,
                         (errcode(ERRCODE_FOREIGN_KEY_VIOLATION),
                          errmsg("ambit: unknown resource_type \"%s\"", resource_type)));
 
+            is_leaf_type = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+
             if (parent_id != NULL)
             {
                 Oid   ptypes[2] = {TEXTOID, TEXTOID};
                 Datum pvals[2] = {CStringGetTextDatum(parent_id), CStringGetTextDatum(resource_type)};
                 char  pnulls[2] = {' ', ' '};
-                bool  isnull;
                 bool  ok;
 
                 ret = SPI_execute_with_args(
-                    "SELECT (pg_catalog.cardinality(rt.allowed_parents) = 0 OR p.resource_type = ANY(rt.allowed_parents)) "
+                    "SELECT (pg_catalog.cardinality(rt.allowed_parents) = 0 OR p.resource_type = ANY(rt.allowed_parents)), "
+                    "       p.resource_type "
                     "FROM ambit.resources p, ambit.resource_types rt "
                     "WHERE p.id = $1 AND rt.id = $2",
                     2, ptypes, pvals, pnulls, false, 1);
@@ -1307,10 +1725,23 @@ ambit_create_resource_c(const char *res_id,
                             (errcode(ERRCODE_CHECK_VIOLATION),
                              errmsg("ambit: resource_type \"%s\" is not allowed under parent \"%s\"",
                                     resource_type, parent_id)));
+                {
+                    Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull);
+                    if (!isnull)
+                    {
+                        char *s = TextDatumGetCString(d);
+                        strlcpy(parent_type, s, sizeof(parent_type));
+                        pfree(s);
+                    }
+                }
             }
+
+            ambit_type_edge_cache_put(cur_xid, cur_cid, resource_type, parent_type, is_leaf_type);
         }
 
-        ambit_allocate_interval_under(parent_id, 2, &new_tin, &new_tout);
+        /* Allocate Euler interval (minimal width=2 for leaf types; tail/64 for internal types) */
+        ambit_allocate_interval_under(parent_id, 2, is_leaf_type, &new_tin, &new_tout,
+                                      parent_type, sizeof(parent_type));
 
         {
             Oid   itypes[6] = {TEXTOID, TEXTOID, TEXTOID, TEXTOID, INT8OID, INT8OID};
@@ -1337,9 +1768,18 @@ ambit_create_resource_c(const char *res_id,
 
             if (ret != SPI_OK_INSERT)
                 elog(ERROR, "ambit: failed to insert resource \"%s\"", res_id);
-
-            ambit_bump_tree_version();
         }
+
+        /* Record hint so ambit.make_key() builds the GiST key in C with zero SPI */
+        g_last_created.valid = true;
+        g_last_created.xid = cur_xid;
+        strlcpy(g_last_created.res_id, res_id, sizeof(g_last_created.res_id));
+        g_last_created.has_parent = (parent_id != NULL);
+        if (parent_id != NULL)
+            strlcpy(g_last_created.parent_id, parent_id, sizeof(g_last_created.parent_id));
+        else
+            g_last_created.parent_id[0] = '\0';
+        g_last_created.tin = (uint64) new_tin;
 
         SPI_finish();
     }
@@ -1390,6 +1830,7 @@ ambit_rebuild_euler_tree(PG_FUNCTION_ARGS)
         if (SPI_connect() != SPI_OK_CONNECT)
             elog(ERROR, "ambit: SPI_connect failed in rebuild_euler_tree");
 
+        SPI_execute("SELECT pg_catalog.pg_advisory_xact_lock(1634558570, 0)", false, 1);
         SPI_execute("SELECT id FROM ambit_sys.state WHERE id = 1 FOR UPDATE", false, 1);
         ambit_assign_euler_dfs(NULL, 0, AMBIT_MAX_TIN);
         SPI_finish();
@@ -1517,10 +1958,10 @@ ambit_resources_trigger(PG_FUNCTION_ARGS)
                                         res_id, new_parent)));
                 }
 
-                /* Count nodes in subtree */
+                /* Count nodes in subtree (bounded on both sides for tin_tout_idx range scan) */
                 {
                     int ret = SPI_execute_with_args(
-                        "SELECT pg_catalog.count(*) FROM ambit.resources WHERE tin >= $1 AND tout <= $2",
+                        "SELECT pg_catalog.count(*) FROM ambit.resources WHERE tin >= $1 AND tin <= $2 AND tout <= $2",
                         2, (Oid[2]){INT8OID, INT8OID},
                         (Datum[2]){Int64GetDatum(old_tin), Int64GetDatum(old_tout)},
                         (char[2]){' ', ' '}, false, 1);
@@ -1528,7 +1969,8 @@ ambit_resources_trigger(PG_FUNCTION_ARGS)
                         sub_count = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
                 }
 
-                ambit_allocate_interval_under(new_parent, 2 * sub_count + 4, &new_tin, &new_tout);
+                ambit_invalidate_tree_caches();
+                ambit_allocate_interval_under(new_parent, 2 * sub_count + 4, false, &new_tin, &new_tout, NULL, 0);
                 ambit_assign_euler_dfs(res_id, new_tin - 1, new_tout + 1);
 
                 /* Refresh GiST sort indexes for moved subtree */
@@ -1537,6 +1979,7 @@ ambit_resources_trigger(PG_FUNCTION_ARGS)
             else if (active_changed)
             {
                 ambit_bump_tree_version();
+                ambit_intervals_xact_reset();
             }
 
             SPI_finish();

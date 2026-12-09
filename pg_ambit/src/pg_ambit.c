@@ -126,6 +126,7 @@ ambit_xact_callback(XactEvent event, void *arg)
         case XACT_EVENT_PARALLEL_ABORT:
             ambit_principal_xact_reset();
             ambit_intervals_xact_reset();
+            ambit_policy_xact_reset();
             ambit_reset_update_stack();
             break;
         default:

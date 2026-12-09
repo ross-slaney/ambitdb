@@ -240,4 +240,7 @@ extern void ambit_create_resource_c(const char *res_id,
 extern void ambit_refresh_sort_indexes_for_subtree(uint64 sub_tin, uint64 sub_tout);
 extern void ambit_refresh_all_sort_indexes(void);
 
+/* ambit_policy.c */
+extern void ambit_policy_xact_reset(void);
+
 #endif /* AMBIT_H */
