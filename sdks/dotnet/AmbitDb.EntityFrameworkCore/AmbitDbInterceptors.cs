@@ -7,7 +7,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace AmbitDb.EntityFrameworkCore;
 
-internal sealed class AmbitPrincipalBinder(Func<string?> getPrincipalId, AmbitDbOptions options)
+internal sealed class AmbitPrincipalBinder(Func<string?>? getPrincipalId, AmbitDbOptions options)
 {
     private sealed record BoundPrincipal(string PrincipalId);
 
@@ -19,6 +19,9 @@ internal sealed class AmbitPrincipalBinder(Func<string?> getPrincipalId, AmbitDb
     {
         if (AmbitPrincipalScope.TryGetCurrent(out var scopedPrincipal))
             return scopedPrincipal;
+
+        if (getPrincipalId is null)
+            return null;
 
         var principal = getPrincipalId();
         return string.IsNullOrWhiteSpace(principal) ? null : principal.Trim();
@@ -213,7 +216,7 @@ public sealed partial class AmbitDbCommandInterceptor : DbCommandInterceptor
     private static partial Regex LockingClauseRegex();
 
     [GeneratedRegex(
-        @"(?:\""?ambit\""?\s*\.\s*\""?(?:run|action_[a-z0-9_]*|create_resource|rebuild_euler_tree|protect_table|set_column_policy|set_immutable_columns|set_action_only_columns|register_action|create_sort_index|set_principal|enable_postgrest|grant_delegate_access|sync_delegate_grants|register_db_role|define_resource_type|define_role)\""?|\b(?:nextval|setval|currval|lastval|set_config|pg_advisory_lock|pg_advisory_lock_shared|pg_advisory_xact_lock|pg_advisory_xact_lock_shared|pg_try_advisory_lock|pg_try_advisory_lock_shared|pg_try_advisory_xact_lock|pg_try_advisory_xact_lock_shared|pg_advisory_unlock|pg_advisory_unlock_shared|pg_advisory_unlock_all|pg_notify|lo_create|lo_creat|lo_unlink|lo_import|lo_export|lo_put)\b)\s*\(",
+        @"(?:\""?ambit\""?\s*\.\s*\""?(?:run|action_[a-z0-9_]*|create_resource|ensure_resource|set_resource_active|move_resource|delete_resource|rebuild_euler_tree|index_table|protect_table|set_column_policy|set_immutable_columns|set_action_only_columns|register_action|create_sort_index|set_principal|enable_postgrest|grant_delegate_access|sync_delegate_grants|register_db_role|create_principal_login|revoke_principal_login|define_resource_type|define_role|delete_role|upsert_principal|add_group_member|remove_group_member|grant_role|revoke_role|revoke_grants)\""?|\b(?:nextval|setval|currval|lastval|set_config|pg_advisory_lock|pg_advisory_lock_shared|pg_advisory_xact_lock|pg_advisory_xact_lock_shared|pg_try_advisory_lock|pg_try_advisory_lock_shared|pg_try_advisory_xact_lock|pg_try_advisory_xact_lock_shared|pg_advisory_unlock|pg_advisory_unlock_shared|pg_advisory_unlock_all|pg_notify|lo_create|lo_creat|lo_unlink|lo_import|lo_export|lo_put)\b)\s*\(",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex MutatingFunctionRegex();
 

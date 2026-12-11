@@ -1,5 +1,8 @@
--- AmbitDB FastAPI + React Example Schema & Seed Data
--- Run as the PostgreSQL admin / superuser role (for example: psql -U postgres -d ambit_demo -f schema.sql).
+-- AmbitDB v0.6.0 (pg_ambit 1.3) FastAPI + React Example Schema & Seed Data
+-- Track 1 — Stateless Backend Mode:
+--   • Single normal PostgreSQL DATABASE_URL pool (zero RLS policies, zero set_principal, zero delegate roles)
+--   • Normal CREATE INDEX declarations automatically mirrored into Subtree-Aware Sort+Bloom GiST indexes
+--   • Automatic C-level group membership expansion (ambit.add_group_member + ambit.grant_role)
 
 CREATE EXTENSION IF NOT EXISTS pg_ambit;
 
@@ -8,99 +11,51 @@ CREATE SCHEMA IF NOT EXISTS app;
 -- ---------------------------------------------------------------------------
 -- 1. Resource hierarchy types: org -> project -> task
 -- ---------------------------------------------------------------------------
-INSERT INTO ambit.resource_types (id, allowed_parents) VALUES
-    ('org',     '{}'),
-    ('project', ARRAY['org']),
-    ('task',    ARRAY['project'])
-ON CONFLICT (id) DO NOTHING;
+SELECT ambit.define_resource_type('org',     '{}'::text[]);
+SELECT ambit.define_resource_type('project', ARRAY['org']);
+SELECT ambit.define_resource_type('task',    ARRAY['project']);
 
 -- ---------------------------------------------------------------------------
--- 2. Permissions & roles
+-- 2. Roles & permissions
 -- ---------------------------------------------------------------------------
-INSERT INTO ambit.permissions (id, resource_type) VALUES
-    ('org.read',      'org'),
-    ('project.read',  'project'),
-    ('project.write', 'project'),
-    ('task.read',     'task'),
-    ('task.create',   'task'),
-    ('task.complete', 'task'),
-    ('task.delete',   'task')
-ON CONFLICT (id) DO NOTHING;
+SELECT ambit.define_role(
+    'org_admin',
+    ARRAY[
+        'org.read',
+        'org.manage_access',
+        'project.read',
+        'project.write',
+        'task.read',
+        'task.create',
+        'task.complete',
+        'task.delete'
+    ],
+    'Organization Admin'
+);
 
-INSERT INTO ambit.roles (id, name) VALUES
-    ('org_admin',      'Organization Admin'),
-    ('project_member', 'Project Member'),
-    ('task_guest',     'External Task Guest'),
-    ('org_auditor',    'Read-Only Auditor')
-ON CONFLICT (id) DO NOTHING;
+SELECT ambit.define_role(
+    'project_member',
+    ARRAY['project.read', 'task.read', 'task.complete'],
+    'Project Member'
+);
 
-INSERT INTO ambit.role_permissions (role_id, permission_id) VALUES
-    -- Org Admin: full access to org, projects, and tasks
-    ('org_admin',      'org.read'),
-    ('org_admin',      'project.read'),
-    ('org_admin',      'project.write'),
-    ('org_admin',      'task.read'),
-    ('org_admin',      'task.create'),
-    ('org_admin',      'task.complete'),
-    ('org_admin',      'task.delete'),
-    -- Project Member: read project/tasks and complete tasks, cannot rename or create
-    ('project_member', 'project.read'),
-    ('project_member', 'task.read'),
-    ('project_member', 'task.complete'),
-    -- External Task Guest: read-only access on explicitly shared task rows
-    ('task_guest',     'task.read'),
-    -- Read-Only Auditor / Support: read-only visibility inside granted org
-    ('org_auditor',    'org.read'),
-    ('org_auditor',    'project.read'),
-    ('org_auditor',    'task.read')
-ON CONFLICT (role_id, permission_id) DO NOTHING;
+SELECT ambit.define_role(
+    'task_guest',
+    ARRAY['task.read'],
+    'External Task Guest'
+);
 
 -- ---------------------------------------------------------------------------
--- 3. Principals & PostgreSQL roles (delegate pool role + direct psql roles)
+-- 3. Application tables + normal PostgreSQL B-tree indexes
 -- ---------------------------------------------------------------------------
-INSERT INTO ambit.principals (id, principal_type, display_name) VALUES
-    ('user:alex',    'user', 'Alex (Acme Org Admin)'),
-    ('user:maya',    'user', 'Maya (Acme Launch Member)'),
-    ('user:sam',     'user', 'Sam (External Guest)'),
-    ('user:jordan',  'user', 'Jordan (Globex Org Admin)'),
-    ('user:support', 'user', 'Support Engineer (Read-Only)'),
-    ('user:auditor', 'user', 'Compliance Auditor (Direct psql)')
-ON CONFLICT (id) DO NOTHING;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_api') THEN
-        CREATE ROLE app_api LOGIN;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'support_ro') THEN
-        CREATE ROLE support_ro LOGIN;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'auditor_direct') THEN
-        CREATE ROLE auditor_direct LOGIN;
-    END IF;
-END $$;
-
-INSERT INTO ambit.db_roles (pg_role, mode, principal_id) VALUES
-    -- Pooled FastAPI backend role: binds each transaction via SELECT ambit.set_principal(...)
-    ('app_api',        'delegate', NULL),
-    -- Direct psql roles: automatically bound to a fixed principal on login
-    ('support_ro',     'direct',   'user:support'),
-    ('auditor_direct', 'direct',   'user:auditor')
-ON CONFLICT (pg_role) DO UPDATE
-    SET mode         = EXCLUDED.mode,
-        principal_id = EXCLUDED.principal_id;
-
--- ---------------------------------------------------------------------------
--- 4. Application tables
--- ---------------------------------------------------------------------------
-CREATE TABLE app.organizations (
+CREATE TABLE IF NOT EXISTS app.organizations (
     id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     resource_id text NOT NULL UNIQUE REFERENCES ambit.resources(id),
     name        text NOT NULL,
     created_at  timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE app.projects (
+CREATE TABLE IF NOT EXISTS app.projects (
     id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     org_id      uuid NOT NULL REFERENCES app.organizations(id) ON DELETE CASCADE,
     resource_id text NOT NULL UNIQUE REFERENCES ambit.resources(id),
@@ -109,7 +64,7 @@ CREATE TABLE app.projects (
     created_at  timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE app.tasks (
+CREATE TABLE IF NOT EXISTS app.tasks (
     id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     project_id   uuid NOT NULL REFERENCES app.projects(id) ON DELETE CASCADE,
     resource_id  text UNIQUE REFERENCES ambit.resources(id),
@@ -119,75 +74,55 @@ CREATE TABLE app.tasks (
     created_at   timestamptz NOT NULL DEFAULT now()
 );
 
-GRANT USAGE ON SCHEMA app TO app_api, support_ro, auditor_direct;
-GRANT SELECT, INSERT, UPDATE, DELETE ON app.organizations, app.projects, app.tasks TO app_api;
-GRANT SELECT ON app.organizations, app.projects, app.tasks TO support_ro;
-GRANT SELECT, UPDATE ON app.organizations, app.projects, app.tasks TO auditor_direct;
+-- Standard PostgreSQL B-tree indexes (automatically mirrored into single-copy
+-- Subtree-Aware Sort+Bloom ambit_ckey_ops GiST indexes by ambit.index_table below):
+CREATE INDEX IF NOT EXISTS idx_app_projects_name         ON app.projects (name, id);
+CREATE INDEX IF NOT EXISTS idx_app_tasks_created         ON app.tasks (created_at, id);
+CREATE INDEX IF NOT EXISTS idx_app_tasks_project_created ON app.tasks (project_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_app_tasks_status_created  ON app.tasks (status, created_at, id);
 
 -- ---------------------------------------------------------------------------
--- 5. Protect tables with row + column policies
+-- 4. Register Track 1 resource tables via ambit.index_table (ZERO RLS!)
 -- ---------------------------------------------------------------------------
-SELECT ambit.protect_table(
-    p_table                     => 'app.organizations'::regclass,
-    p_resource_type             => 'org',
-    p_select_permission         => 'org.read',
-    p_insert_permission         => NULL,
-    p_delete_permission         => NULL,
-    p_update_default_permission => NULL,
-    p_resource_column           => 'resource_id',
-    p_owns_resource             => true
+SELECT ambit.index_table(
+    p_table           => 'app.organizations'::regclass,
+    p_resource_column => 'resource_id',
+    p_resource_type   => 'org',
+    p_owns_resource   => false
 );
 
-SELECT ambit.protect_table(
-    p_table                     => 'app.projects'::regclass,
-    p_resource_type             => 'project',
-    p_select_permission         => 'project.read',
-    p_insert_permission         => 'project.write',
-    p_delete_permission         => 'project.write',
-    p_update_default_permission => 'project.write',
-    p_resource_column           => 'resource_id',
-    p_owns_resource             => true,
-    p_parent_column             => 'org_id',
-    p_parent_table              => 'app.organizations'::regclass
+SELECT ambit.index_table(
+    p_table           => 'app.projects'::regclass,
+    p_resource_column => 'resource_id',
+    p_resource_type   => 'project',
+    p_owns_resource   => false,
+    p_parent_column   => 'org_id',
+    p_parent_table    => 'app.organizations'::regclass
 );
 
-SELECT ambit.protect_table(
-    p_table                     => 'app.tasks'::regclass,
-    p_resource_type             => 'task',
-    p_select_permission         => 'task.read',
-    p_insert_permission         => 'task.create',
-    p_delete_permission         => 'task.delete',
-    p_update_default_permission => NULL,
-    p_resource_column           => 'resource_id',
-    p_owns_resource             => true,
-    p_parent_column             => 'project_id',
-    p_parent_table              => 'app.projects'::regclass
+SELECT ambit.index_table(
+    p_table           => 'app.tasks'::regclass,
+    p_resource_column => 'resource_id',
+    p_resource_type   => 'task',
+    p_owns_resource   => true,
+    p_parent_column   => 'project_id',
+    p_parent_table    => 'app.projects'::regclass
 );
 
--- Column-level UPDATE policies on app.tasks:
--- Completing a task updates status/completed_at (task.complete).
--- Renaming a task updates title (project.write -> 42501 for Maya and Sam).
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'id',           'immutable');
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'resource_id',  'immutable');
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'created_at',   'immutable');
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'project_id',   'permission', 'project.write');
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'title',        'permission', 'project.write');
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'status',       'permission', 'task.complete');
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'completed_at', 'permission', 'task.complete');
-
 -- ---------------------------------------------------------------------------
--- 6. Seed realistic multi-org hierarchy and data
+-- 5. Seed multi-org hierarchy and domain rows
 -- ---------------------------------------------------------------------------
-SELECT ambit.create_resource('org:acme',                 NULL,       'org',     'Acme Corp');
-SELECT ambit.create_resource('project:acme-launch',      'org:acme', 'project', 'Launch');
-SELECT ambit.create_resource('project:acme-billing',     'org:acme', 'project', 'Billing');
+SELECT ambit.ensure_resource('org:acme',                 'org',     NULL,       'Acme Corp');
+SELECT ambit.ensure_resource('project:acme-launch',      'project', 'org:acme', 'Launch');
+SELECT ambit.ensure_resource('project:acme-billing',     'project', 'org:acme', 'Billing');
 
-SELECT ambit.create_resource('org:globex',               NULL,         'org',     'Globex');
-SELECT ambit.create_resource('project:globex-migration', 'org:globex', 'project', 'Migration');
+SELECT ambit.ensure_resource('org:globex',               'org',     NULL,         'Globex');
+SELECT ambit.ensure_resource('project:globex-migration', 'project', 'org:globex', 'Migration');
 
 INSERT INTO app.organizations (id, resource_id, name) VALUES
     ('11111111-1111-4111-8111-111111111111', 'org:acme',   'Acme Corp'),
-    ('22222222-2222-4222-8222-222222222222', 'org:globex', 'Globex');
+    ('22222222-2222-4222-8222-222222222222', 'org:globex', 'Globex')
+ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO app.projects (id, org_id, resource_id, name, description) VALUES
     (
@@ -210,43 +145,55 @@ INSERT INTO app.projects (id, org_id, resource_id, name, description) VALUES
         'project:globex-migration',
         'Migration',
         'Separate organization cluster cutover'
-    );
+    )
+ON CONFLICT (id) DO NOTHING;
 
--- Task rows auto-allocate their own ambit.resources entry under the parent project.
-INSERT INTO app.tasks (id, project_id, title) VALUES
+-- Task rows auto-allocate their own ambit.resources node under the parent project (owns_resource => true).
+INSERT INTO app.tasks (id, project_id, title, created_at) VALUES
     (
         '10000000-0000-4000-8000-000000000001',
         'aaaaaaaa-1111-4111-8111-111111111111',
-        'Finalize launch blog post'
+        'Finalize launch blog post',
+        TIMESTAMPTZ '2026-09-01T09:00:00Z'
     ),
     (
         '10000000-0000-4000-8000-000000000002',
         'aaaaaaaa-1111-4111-8111-111111111111',
-        'Publish pricing page'
+        'Publish pricing page',
+        TIMESTAMPTZ '2026-09-01T09:05:00Z'
     ),
     (
         '10000000-0000-4000-8000-000000000003',
         'aaaaaaaa-2222-4222-8222-222222222222',
-        'Reconcile Q4 invoices'
+        'Reconcile Q4 invoices',
+        TIMESTAMPTZ '2026-09-01T09:10:00Z'
     ),
     (
         '20000000-0000-4000-8000-000000000001',
         'bbbbbbbb-1111-4111-8111-111111111111',
-        'Cut over primary cluster'
-    );
+        'Cut over primary cluster',
+        TIMESTAMPTZ '2026-09-01T09:15:00Z'
+    )
+ON CONFLICT (id) DO NOTHING;
 
 -- ---------------------------------------------------------------------------
--- 7. Grants
+-- 6. Group memberships & role grants (auto-registers principals on demand)
 -- ---------------------------------------------------------------------------
-INSERT INTO ambit.grants (subject_id, role_id, resource_id) VALUES
-    ('user:alex',    'org_admin',      'org:acme'),
-    ('user:maya',    'project_member', 'project:acme-launch'),
-    ('user:jordan',  'org_admin',      'org:globex'),
-    ('user:support', 'org_auditor',    'org:acme'),
-    ('user:auditor', 'org_auditor',    'org:acme');
+-- Alex & Jordan hold direct org_admin grants on their respective organizations:
+SELECT ambit.grant_role('user:alex',   'org_admin', 'org:acme');
+SELECT ambit.grant_role('user:jordan', 'org_admin', 'org:globex');
 
--- Share exactly one task in Launch with external guest Sam.
-INSERT INTO ambit.grants (subject_id, role_id, resource_id)
-SELECT 'user:sam', 'task_guest', resource_id
-FROM app.tasks
-WHERE id = '10000000-0000-4000-8000-000000000001';
+-- Maya inherits project_member on project:acme-launch via squad group grp:acme-launch-squad:
+SELECT ambit.add_group_member('grp:acme-launch-squad', 'user:maya');
+SELECT ambit.grant_role('grp:acme-launch-squad', 'project_member', 'project:acme-launch');
+
+-- Share exactly one task in Launch directly with external guest Sam:
+SELECT ambit.grant_role('user:sam', 'task_guest', t.resource_id)
+FROM app.tasks t
+WHERE t.id = '10000000-0000-4000-8000-000000000001';
+
+ANALYZE app.organizations;
+ANALYZE app.projects;
+ANALYZE app.tasks;
+ANALYZE ambit.resources;
+ANALYZE ambit.grants;

@@ -1,5 +1,6 @@
 {
-  "timestamp_utc": "2026-12-07 04:54:24 UTC",
+  "label": "bench_1m_v060",
+  "timestamp_utc": "2026-12-11 01:03:11 UTC",
   "host": {
     "os": "Darwin 27.2.0",
     "arch": "arm64",
@@ -7,486 +8,2105 @@
     "cpu_cores": 10,
     "ram_gb": 32.0
   },
-  "setup": {
-    "postgres_version": "17.12 (Debian 17.12-1.pgdg12+1)",
-    "shared_buffers": "512MB",
-    "work_mem": "64MB",
-    "resource_count": 1010556,
-    "product_count": 1000000,
-    "timings": {
-      "load_resources_s": 17.18,
-      "rebuild_euler_s": 16.81,
-      "load_products_s": 16.4,
-      "build_btrees_s": 0.57,
-      "grants_and_rls_s": 0.33,
-      "build_gist_s": 61.62,
-      "vacuum_analyze_s": 1.42,
-      "setup_total_s": 114.42
-    },
-    "storage": {
-      "products_heap_mb": 240.0,
-      "products_total_mb": 696.5,
-      "gist_price_index_mb": 193.8,
-      "btree_price_index_mb": 60.2,
-      "btree_store_price_index_mb": 105.2,
-      "paper2_price_projection_mb": 706.0
-    }
-  },
-  "paper2_callers": [
-    {
-      "caller": "Administrator",
-      "visible_rows": 1000000,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 1.028,
-        "planning_ms": 0.037,
-        "shared_hit": 220,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist"
-        ],
-        "runs": 7
+  "dataset": {
+    "meta": {
+      "dbname": "bench_1m_d6",
+      "postgres_version": "17.12 (Debian 17.12-1.pgdg12+1)",
+      "ext_version": "1.3",
+      "n_products": 1000000,
+      "n_stores": 10000,
+      "resource_count": 1010556,
+      "depth": 6,
+      "early_store": 1,
+      "far_store_200": 200,
+      "mid_store": 4999,
+      "mid_far_store": 5000,
+      "mid_group_id": "region:250",
+      "tail_grant_id": "chain:50",
+      "sparse_leaf_id": "product:499842",
+      "deact_zero_id": "store:21",
+      "deact_parent": "region:2",
+      "move_subtree_id": "region:125",
+      "move_target_parent": "chain:7",
+      "move_expected_products": 2000,
+      "k_store_counts": [
+        1,
+        8,
+        10,
+        50,
+        64,
+        100,
+        200,
+        256,
+        500
+      ],
+      "leaf_grant_count": 10000,
+      "price_ckey_index": "_ambit_cki_17217",
+      "timings": {
+        "load_resources_s": 17.016,
+        "rebuild_euler_s": 16.535,
+        "load_products_s": 16.818,
+        "build_btrees_s": 0.546,
+        "grants_and_rls_s": 0.384,
+        "vacuum_analyze_s": 17.364,
+        "build_gist_s": 4.025,
+        "setup_total_s": 388.301
       },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 0.709,
-        "planning_ms": 0.019,
-        "shared_hit": 158,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_btree"
-        ],
-        "runs": 7
-      },
-      "paper2_pg16": {
-        "a_ms": 5.6,
-        "a_rows": 20,
-        "b_ms": 14.0,
-        "b_rows": 40
+      "storage": {
+        "products_heap_mb": 459.56,
+        "products_total_mb": 1029.59,
+        "gist_price_index_mb": 146.84,
+        "btree_price_index_mb": 30.1,
+        "btree_store_price_index_mb": 38.7
       }
     },
-    {
-      "caller": "Region manager",
-      "visible_rows": 2000,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 0.795,
-        "planning_ms": 0.027,
-        "shared_hit": 201,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist"
-        ],
-        "runs": 7
+    "reads": [
+      {
+        "name": "Administrator (100%)",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.526,
+          "planning_ms": 0.376,
+          "buffers": 224,
+          "shared_hit": 224,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.542,
+          "planning_ms": 1.192,
+          "buffers": 75,
+          "shared_hit": 75,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.542,
+          "planning_ms": 1.192,
+          "buffers": 75,
+          "shared_hit": 75,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": {
+          "timed_out": false,
+          "median_ms": 1493.54,
+          "planning_ms": 3.23,
+          "buffers": 1035242,
+          "shared_hit": 1022927,
+          "shared_read": 12315,
+          "rows_removed": 31,
+          "indexes": [
+            "ambit_resources_inactive_tin_idx",
+            "ambit_role_permissions_perm_idx",
+            "idx_native_price_btree",
+            "resources_pkey"
+          ],
+          "uses_ambit_scan": false
+        },
+        "plain_rls": {
+          "timed_out": false,
+          "median_ms": 1.077,
+          "planning_ms": 0.355,
+          "buffers": 164,
+          "shared_hit": 164,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "idx_native_price_btree"
+          ],
+          "uses_ambit_scan": false
+        }
       },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 170.7,
-        "planning_ms": 0.03,
-        "shared_hit": 55941,
-        "shared_read": 0,
-        "rows_removed": 9286,
-        "indexes": [
-          "idx_bench_price_btree"
-        ],
-        "runs": 7
+      {
+        "name": "Division (~20%)",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.548,
+          "planning_ms": 0.381,
+          "buffers": 225,
+          "shared_hit": 225,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.561,
+          "planning_ms": 1.256,
+          "buffers": 76,
+          "shared_hit": 76,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.561,
+          "planning_ms": 1.256,
+          "buffers": 76,
+          "shared_hit": 76,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": {
+          "timed_out": false,
+          "median_ms": 1142.788,
+          "planning_ms": 2.992,
+          "buffers": 1035459,
+          "shared_hit": 1023162,
+          "shared_read": 12297,
+          "rows_removed": 100,
+          "indexes": [
+            "ambit_resources_inactive_tin_idx",
+            "ambit_role_permissions_perm_idx",
+            "idx_native_price_btree",
+            "resources_pkey"
+          ],
+          "uses_ambit_scan": false
+        },
+        "plain_rls": {
+          "timed_out": false,
+          "median_ms": 1.372,
+          "planning_ms": 0.334,
+          "buffers": 509,
+          "shared_hit": 509,
+          "shared_read": 0,
+          "rows_removed": 69,
+          "indexes": [
+            "idx_native_price_btree"
+          ],
+          "uses_ambit_scan": false
+        }
       },
-      "paper2_pg16": {
-        "a_ms": 416.8,
-        "a_rows": 9306,
-        "b_ms": 18.6,
-        "b_rows": 80
+      {
+        "name": "Mid-level (region:250)",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.511,
+          "planning_ms": 0.357,
+          "buffers": 255,
+          "shared_hit": 255,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.648,
+          "planning_ms": 1.178,
+          "buffers": 107,
+          "shared_hit": 107,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.648,
+          "planning_ms": 1.178,
+          "buffers": 107,
+          "shared_hit": 107,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": {
+          "timed_out": false,
+          "median_ms": 1664.789,
+          "planning_ms": 2.594,
+          "buffers": 1045338,
+          "shared_hit": 1023685,
+          "shared_read": 21653,
+          "rows_removed": 9941,
+          "indexes": [
+            "ambit_resources_inactive_tin_idx",
+            "ambit_role_permissions_perm_idx",
+            "idx_native_price_btree",
+            "resources_pkey"
+          ],
+          "uses_ambit_scan": false
+        },
+        "plain_rls": {
+          "timed_out": false,
+          "median_ms": 70.008,
+          "planning_ms": 0.449,
+          "buffers": 49751,
+          "shared_hit": 49751,
+          "shared_read": 0,
+          "rows_removed": 9910,
+          "indexes": [
+            "idx_native_price_btree"
+          ],
+          "uses_ambit_scan": false
+        }
+      },
+      {
+        "name": "Early store (store:1)",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.702,
+          "planning_ms": 0.381,
+          "buffers": 287,
+          "shared_hit": 287,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.667,
+          "planning_ms": 1.211,
+          "buffers": 135,
+          "shared_hit": 135,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.667,
+          "planning_ms": 1.211,
+          "buffers": 135,
+          "shared_hit": 135,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": {
+          "timed_out": false,
+          "median_ms": 1307.293,
+          "planning_ms": 2.824,
+          "buffers": 1229573,
+          "shared_hit": 1216206,
+          "shared_read": 13367,
+          "rows_removed": 193473,
+          "indexes": [
+            "ambit_resources_inactive_tin_idx",
+            "ambit_role_permissions_perm_idx",
+            "idx_native_price_btree",
+            "resources_pkey"
+          ],
+          "uses_ambit_scan": false
+        },
+        "plain_rls": null
+      },
+      {
+        "name": "Store (mid, uniform)",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.5,
+          "planning_ms": 0.356,
+          "buffers": 282,
+          "shared_hit": 282,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.675,
+          "planning_ms": 1.228,
+          "buffers": 134,
+          "shared_hit": 134,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.675,
+          "planning_ms": 1.228,
+          "buffers": 134,
+          "shared_hit": 134,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": {
+          "timed_out": false,
+          "median_ms": 1213.14,
+          "planning_ms": 2.981,
+          "buffers": 1221314,
+          "shared_hit": 1209278,
+          "shared_read": 12036,
+          "rows_removed": 185246,
+          "indexes": [
+            "ambit_resources_inactive_tin_idx",
+            "ambit_role_permissions_perm_idx",
+            "idx_native_price_btree",
+            "resources_pkey"
+          ],
+          "uses_ambit_scan": false
+        },
+        "plain_rls": {
+          "timed_out": false,
+          "median_ms": 1283.693,
+          "planning_ms": 1.35,
+          "buffers": 927472,
+          "shared_hit": 927472,
+          "shared_read": 0,
+          "rows_removed": 185215,
+          "indexes": [
+            "idx_native_price_btree"
+          ],
+          "uses_ambit_scan": false
+        }
+      },
+      {
+        "name": "Far-end store (store:200)",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 2.098,
+          "planning_ms": 0.425,
+          "buffers": 473,
+          "shared_hit": 473,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 1.09,
+          "planning_ms": 1.161,
+          "buffers": 321,
+          "shared_hit": 321,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 1.09,
+          "planning_ms": 1.161,
+          "buffers": 321,
+          "shared_hit": 321,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": {
+          "timed_out": false,
+          "median_ms": 2131.189,
+          "planning_ms": 2.917,
+          "buffers": 2022985,
+          "shared_hit": 2007779,
+          "shared_read": 15206,
+          "rows_removed": 983857,
+          "indexes": [
+            "ambit_resources_inactive_tin_idx",
+            "ambit_role_permissions_perm_idx",
+            "idx_native_price_btree",
+            "resources_pkey"
+          ],
+          "uses_ambit_scan": false
+        },
+        "plain_rls": null
+      },
+      {
+        "name": "Far-end mid-tree store",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 2.2,
+          "planning_ms": 0.355,
+          "buffers": 688,
+          "shared_hit": 688,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 1.209,
+          "planning_ms": 1.153,
+          "buffers": 540,
+          "shared_hit": 540,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 1.209,
+          "planning_ms": 1.153,
+          "buffers": 540,
+          "shared_hit": 540,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": {
+          "timed_out": false,
+          "median_ms": 2050.728,
+          "planning_ms": 2.849,
+          "buffers": 2022735,
+          "shared_hit": 2010827,
+          "shared_read": 11908,
+          "rows_removed": 983608,
+          "indexes": [
+            "ambit_resources_inactive_tin_idx",
+            "ambit_role_permissions_perm_idx",
+            "idx_native_price_btree",
+            "resources_pkey"
+          ],
+          "uses_ambit_scan": false
+        },
+        "plain_rls": {
+          "timed_out": false,
+          "median_ms": 6797.004,
+          "planning_ms": 1.42,
+          "buffers": 4922341,
+          "shared_hit": 4922341,
+          "shared_read": 0,
+          "rows_removed": 983577,
+          "indexes": [
+            "idx_native_price_btree"
+          ],
+          "uses_ambit_scan": false
+        }
+      },
+      {
+        "name": "Far-end high-tin tail",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.544,
+          "planning_ms": 0.376,
+          "buffers": 230,
+          "shared_hit": 230,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.547,
+          "planning_ms": 1.242,
+          "buffers": 78,
+          "shared_hit": 78,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.547,
+          "planning_ms": 1.242,
+          "buffers": 78,
+          "shared_hit": 78,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": {
+          "timed_out": false,
+          "median_ms": 2061.567,
+          "planning_ms": 2.85,
+          "buffers": 2018945,
+          "shared_hit": 2007101,
+          "shared_read": 11844,
+          "rows_removed": 979832,
+          "indexes": [
+            "ambit_resources_inactive_tin_idx",
+            "ambit_role_permissions_perm_idx",
+            "idx_native_price_btree",
+            "resources_pkey"
+          ],
+          "uses_ambit_scan": false
+        },
+        "plain_rls": {
+          "timed_out": false,
+          "median_ms": 6675.474,
+          "planning_ms": 1.331,
+          "buffers": 4903451,
+          "shared_hit": 4903451,
+          "shared_read": 0,
+          "rows_removed": 979801,
+          "indexes": [
+            "idx_native_price_btree"
+          ],
+          "uses_ambit_scan": false
+        }
+      },
+      {
+        "name": "Sparse single leaf (1 row)",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 2.114,
+          "planning_ms": 0.392,
+          "buffers": 447,
+          "shared_hit": 447,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 1.194,
+          "planning_ms": 1.145,
+          "buffers": 375,
+          "shared_hit": 375,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 1.194,
+          "planning_ms": 1.145,
+          "buffers": 375,
+          "shared_hit": 375,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": {
+          "timed_out": false,
+          "median_ms": 2046.711,
+          "planning_ms": 2.867,
+          "buffers": 2039201,
+          "shared_hit": 2027359,
+          "shared_read": 11842,
+          "rows_removed": 1000030,
+          "indexes": [
+            "ambit_resources_inactive_tin_idx",
+            "ambit_role_permissions_perm_idx",
+            "idx_native_price_btree",
+            "resources_pkey"
+          ],
+          "uses_ambit_scan": false
+        },
+        "plain_rls": null
+      },
+      {
+        "name": "Deactivated subtree (0 rows)",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 0.788,
+          "planning_ms": 0.418,
+          "buffers": 71,
+          "shared_hit": 71,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.485,
+          "planning_ms": 1.202,
+          "buffers": 54,
+          "shared_hit": 54,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.485,
+          "planning_ms": 1.202,
+          "buffers": 54,
+          "shared_hit": 54,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": {
+          "timed_out": false,
+          "median_ms": 1705.329,
+          "planning_ms": 2.893,
+          "buffers": 2039201,
+          "shared_hit": 2027485,
+          "shared_read": 11716,
+          "rows_removed": 1000032,
+          "indexes": [
+            "ambit_resources_inactive_tin_idx",
+            "ambit_role_permissions_perm_idx",
+            "idx_native_price_btree",
+            "resources_pkey"
+          ],
+          "uses_ambit_scan": false
+        },
+        "plain_rls": null
+      },
+      {
+        "name": "Scoped DB role (1 store)",
+        "track1": null,
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.753,
+          "planning_ms": 1.298,
+          "buffers": 154,
+          "shared_hit": 154,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.753,
+          "planning_ms": 1.298,
+          "buffers": 154,
+          "shared_hit": 154,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": null,
+        "plain_rls": null
+      },
+      {
+        "name": "Scoped store SQL filter",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.41,
+          "planning_ms": 0.378,
+          "buffers": 222,
+          "shared_hit": 222,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17220 (source: idx_bench_store_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.634,
+          "planning_ms": 1.195,
+          "buffers": 74,
+          "shared_hit": 74,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17220 (source: idx_bench_store_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.634,
+          "planning_ms": 1.195,
+          "buffers": 74,
+          "shared_hit": 74,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17220 (source: idx_bench_store_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": {
+          "timed_out": false,
+          "median_ms": 0.564,
+          "planning_ms": 1.354,
+          "buffers": 243,
+          "shared_hit": 243,
+          "shared_read": 0,
+          "rows_removed": 21,
+          "indexes": [
+            "ambit_resources_inactive_tin_idx",
+            "ambit_role_permissions_perm_idx",
+            "idx_native_store_price_btree",
+            "resources_pkey"
+          ],
+          "uses_ambit_scan": false
+        },
+        "plain_rls": {
+          "timed_out": false,
+          "median_ms": 0.943,
+          "planning_ms": 0.328,
+          "buffers": 158,
+          "shared_hit": 158,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "idx_native_store_price_btree"
+          ],
+          "uses_ambit_scan": false
+        }
+      },
+      {
+        "name": "Deactivated 50% subtree",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.672,
+          "planning_ms": 0.383,
+          "buffers": 300,
+          "shared_hit": 300,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.757,
+          "planning_ms": 1.293,
+          "buffers": 147,
+          "shared_hit": 147,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.757,
+          "planning_ms": 1.293,
+          "buffers": 147,
+          "shared_hit": 147,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "native_sql_rls": {
+          "timed_out": false,
+          "median_ms": 1066.145,
+          "planning_ms": 2.935,
+          "buffers": 1054925,
+          "shared_hit": 1043273,
+          "shared_read": 11652,
+          "rows_removed": 19492,
+          "indexes": [
+            "ambit_resources_inactive_tin_idx",
+            "ambit_role_permissions_perm_idx",
+            "idx_native_price_btree",
+            "resources_pkey"
+          ],
+          "uses_ambit_scan": false
+        },
+        "plain_rls": null
       }
-    },
-    {
-      "caller": "Store manager",
-      "visible_rows": 100,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 0.947,
-        "planning_ms": 0.032,
-        "shared_hit": 352,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist"
-        ],
-        "runs": 7
+    ],
+    "k_sweep": [
+      {
+        "k": 1,
+        "kind": "stores",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.672,
+          "planning_ms": 0.431,
+          "buffers": 282,
+          "shared_hit": 282,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.683,
+          "planning_ms": 1.298,
+          "buffers": 134,
+          "shared_hit": 134,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.683,
+          "planning_ms": 1.298,
+          "buffers": 134,
+          "shared_hit": 134,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
       },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 3711.589,
-        "planning_ms": 0.04,
-        "shared_hit": 1106644,
-        "shared_read": 0,
-        "rows_removed": 184185,
-        "indexes": [
-          "idx_bench_price_btree"
-        ],
-        "runs": 1
+      {
+        "k": 8,
+        "kind": "stores",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.8,
+          "planning_ms": 0.382,
+          "buffers": 379,
+          "shared_hit": 379,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.734,
+          "planning_ms": 1.342,
+          "buffers": 175,
+          "shared_hit": 175,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.734,
+          "planning_ms": 1.342,
+          "buffers": 175,
+          "shared_hit": 175,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
       },
-      "paper2_pg16": {
-        "a_ms": 8420.0,
-        "a_rows": 184205,
-        "b_ms": 22.6,
-        "b_rows": 80
+      {
+        "k": 10,
+        "kind": "stores",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.889,
+          "planning_ms": 0.398,
+          "buffers": 413,
+          "shared_hit": 413,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.738,
+          "planning_ms": 1.222,
+          "buffers": 193,
+          "shared_hit": 193,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.738,
+          "planning_ms": 1.222,
+          "buffers": 193,
+          "shared_hit": 193,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
+      },
+      {
+        "k": 50,
+        "kind": "stores",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 2.611,
+          "planning_ms": 0.398,
+          "buffers": 1046,
+          "shared_hit": 1046,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 1.006,
+          "planning_ms": 1.765,
+          "buffers": 504,
+          "shared_hit": 504,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 1.006,
+          "planning_ms": 1.765,
+          "buffers": 504,
+          "shared_hit": 504,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
+      },
+      {
+        "k": 64,
+        "kind": "stores",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 2.888,
+          "planning_ms": 0.423,
+          "buffers": 1257,
+          "shared_hit": 1257,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 1.119,
+          "planning_ms": 1.767,
+          "buffers": 604,
+          "shared_hit": 604,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 1.119,
+          "planning_ms": 1.767,
+          "buffers": 604,
+          "shared_hit": 604,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
+      },
+      {
+        "k": 100,
+        "kind": "stores",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 3.273,
+          "planning_ms": 0.405,
+          "buffers": 1867,
+          "shared_hit": 1867,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 1.326,
+          "planning_ms": 2.217,
+          "buffers": 907,
+          "shared_hit": 907,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 1.326,
+          "planning_ms": 2.217,
+          "buffers": 907,
+          "shared_hit": 907,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
+      },
+      {
+        "k": 200,
+        "kind": "stores",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 4.61,
+          "planning_ms": 0.419,
+          "buffers": 3424,
+          "shared_hit": 3424,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 1.928,
+          "planning_ms": 2.898,
+          "buffers": 1680,
+          "shared_hit": 1680,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 1.928,
+          "planning_ms": 2.898,
+          "buffers": 1680,
+          "shared_hit": 1680,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
+      },
+      {
+        "k": 256,
+        "kind": "stores",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 5.146,
+          "planning_ms": 0.409,
+          "buffers": 4327,
+          "shared_hit": 4327,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 2.444,
+          "planning_ms": 2.929,
+          "buffers": 2131,
+          "shared_hit": 2131,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 2.444,
+          "planning_ms": 2.929,
+          "buffers": 2131,
+          "shared_hit": 2131,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
+      },
+      {
+        "k": 500,
+        "kind": "stores",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 8.358,
+          "planning_ms": 0.407,
+          "buffers": 8237,
+          "shared_hit": 8237,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 3.753,
+          "planning_ms": 4.821,
+          "buffers": 4085,
+          "shared_hit": 4085,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 3.753,
+          "planning_ms": 4.821,
+          "buffers": 4085,
+          "shared_hit": 4085,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
+      },
+      {
+        "k": 10000,
+        "kind": "single_products",
+        "track1": {
+          "timed_out": false,
+          "median_ms": 204.976,
+          "planning_ms": 0.464,
+          "buffers": 160540,
+          "shared_hit": 160540,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 102.845,
+          "planning_ms": 102.708,
+          "buffers": 80249,
+          "shared_hit": 80249,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 102.845,
+          "planning_ms": 102.708,
+          "buffers": 80249,
+          "shared_hit": 80249,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
       }
-    },
-    {
-      "caller": "100 stores",
-      "visible_rows": 10000,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 1.344,
-        "planning_ms": 0.045,
-        "shared_hit": 591,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist"
-        ],
-        "runs": 7
+    ],
+    "pagination": [
+      {
+        "label": "P=10 (page 1)",
+        "limit": 10,
+        "page": 1,
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.618,
+          "planning_ms": 0.394,
+          "buffers": 186,
+          "shared_hit": 186,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.577,
+          "planning_ms": 1.184,
+          "buffers": 78,
+          "shared_hit": 78,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.577,
+          "planning_ms": 1.184,
+          "buffers": 78,
+          "shared_hit": 78,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
       },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 38.647,
-        "planning_ms": 0.038,
-        "shared_hit": 13131,
-        "shared_read": 0,
-        "rows_removed": 2093,
-        "indexes": [
-          "idx_bench_price_btree"
-        ],
-        "runs": 7
+      {
+        "label": "P=20 (page 1)",
+        "limit": 20,
+        "page": 1,
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.618,
+          "planning_ms": 0.382,
+          "buffers": 255,
+          "shared_hit": 255,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.668,
+          "planning_ms": 1.278,
+          "buffers": 107,
+          "shared_hit": 107,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.668,
+          "planning_ms": 1.278,
+          "buffers": 107,
+          "shared_hit": 107,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
       },
-      "paper2_pg16": {
-        "a_ms": 107.6,
-        "a_rows": 2233,
-        "b_ms": 21.8,
-        "b_rows": 4040
+      {
+        "label": "P=20 (page 5 cursor)",
+        "limit": 20,
+        "page": 5,
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.737,
+          "planning_ms": 0.407,
+          "buffers": 264,
+          "shared_hit": 264,
+          "shared_read": 0,
+          "rows_removed": 1,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.665,
+          "planning_ms": 1.146,
+          "buffers": 112,
+          "shared_hit": 112,
+          "shared_read": 0,
+          "rows_removed": 1,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.665,
+          "planning_ms": 1.146,
+          "buffers": 112,
+          "shared_hit": 112,
+          "shared_read": 0,
+          "rows_removed": 1,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
+      },
+      {
+        "label": "P=50 (page 1)",
+        "limit": 50,
+        "page": 1,
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.911,
+          "planning_ms": 0.373,
+          "buffers": 458,
+          "shared_hit": 458,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.854,
+          "planning_ms": 1.167,
+          "buffers": 190,
+          "shared_hit": 190,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.854,
+          "planning_ms": 1.167,
+          "buffers": 190,
+          "shared_hit": 190,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
+      },
+      {
+        "label": "P=200 (page 1)",
+        "limit": 200,
+        "page": 1,
+        "track1": {
+          "timed_out": false,
+          "median_ms": 3.226,
+          "planning_ms": 0.406,
+          "buffers": 1473,
+          "shared_hit": 1473,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 1.871,
+          "planning_ms": 1.351,
+          "buffers": 605,
+          "shared_hit": 605,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 1.871,
+          "planning_ms": 1.351,
+          "buffers": 605,
+          "shared_hit": 605,
+          "shared_read": 0,
+          "rows_removed": 0,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
+      },
+      {
+        "label": "P=20 (deep page 100 cursor)",
+        "limit": 20,
+        "page": 100,
+        "track1": {
+          "timed_out": false,
+          "median_ms": 1.766,
+          "planning_ms": 0.42,
+          "buffers": 252,
+          "shared_hit": 252,
+          "shared_read": 0,
+          "rows_removed": 1,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "track2": {
+          "timed_out": false,
+          "median_ms": 0.699,
+          "planning_ms": 1.227,
+          "buffers": 100,
+          "shared_hit": 100,
+          "shared_read": 0,
+          "rows_removed": 1,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        },
+        "ambit_gist": {
+          "timed_out": false,
+          "median_ms": 0.699,
+          "planning_ms": 1.227,
+          "buffers": 100,
+          "shared_hit": 100,
+          "shared_read": 0,
+          "rows_removed": 1,
+          "indexes": [
+            "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+          ],
+          "uses_ambit_scan": true
+        }
       }
-    },
-    {
-      "caller": "10,000 single products",
-      "visible_rows": 10000,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 60.716,
-        "planning_ms": 0.047,
-        "shared_hit": 40325,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist"
-        ],
-        "runs": 7
+    ],
+    "ablation": [
+      {
+        "caller": "Administrator",
+        "modes": {
+          "full": {
+            "timed_out": false,
+            "median_ms": 0.554,
+            "planning_ms": 1.214,
+            "buffers": 75,
+            "shared_hit": 75,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "euler_only": {
+            "timed_out": false,
+            "median_ms": 0.53,
+            "planning_ms": 1.176,
+            "buffers": 75,
+            "shared_hit": 75,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "sort_only": {
+            "timed_out": false,
+            "median_ms": 0.553,
+            "planning_ms": 1.221,
+            "buffers": 75,
+            "shared_hit": 75,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "native_sql_rls": {
+            "timed_out": false,
+            "median_ms": 1533.446,
+            "planning_ms": 2.872,
+            "buffers": 1035242,
+            "shared_hit": 1023654,
+            "shared_read": 11588,
+            "rows_removed": 31,
+            "indexes": [
+              "ambit_resources_inactive_tin_idx",
+              "ambit_role_permissions_perm_idx",
+              "idx_native_price_btree",
+              "resources_pkey"
+            ],
+            "uses_ambit_scan": false
+          },
+          "plain_rls": {
+            "timed_out": false,
+            "median_ms": 1.036,
+            "planning_ms": 0.318,
+            "buffers": 164,
+            "shared_hit": 164,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "idx_native_price_btree"
+            ],
+            "uses_ambit_scan": false
+          }
+        }
       },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 86.838,
-        "planning_ms": 0.038,
-        "shared_hit": 49528,
-        "shared_read": 0,
-        "rows_removed": 1538,
-        "indexes": [
-          "idx_bench_price_btree"
-        ],
-        "runs": 7
+      {
+        "caller": "Region manager",
+        "modes": {
+          "full": {
+            "timed_out": false,
+            "median_ms": 0.651,
+            "planning_ms": 1.27,
+            "buffers": 107,
+            "shared_hit": 107,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "euler_only": {
+            "timed_out": false,
+            "median_ms": 1.163,
+            "planning_ms": 1.275,
+            "buffers": 260,
+            "shared_hit": 260,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "sort_only": {
+            "timed_out": false,
+            "median_ms": 1.173,
+            "planning_ms": 1.227,
+            "buffers": 260,
+            "shared_hit": 260,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "native_sql_rls": {
+            "timed_out": false,
+            "median_ms": 1051.346,
+            "planning_ms": 2.828,
+            "buffers": 1045338,
+            "shared_hit": 1033814,
+            "shared_read": 11524,
+            "rows_removed": 9941,
+            "indexes": [
+              "ambit_resources_inactive_tin_idx",
+              "ambit_role_permissions_perm_idx",
+              "idx_native_price_btree",
+              "resources_pkey"
+            ],
+            "uses_ambit_scan": false
+          },
+          "plain_rls": {
+            "timed_out": false,
+            "median_ms": 68.482,
+            "planning_ms": 0.367,
+            "buffers": 49751,
+            "shared_hit": 49751,
+            "shared_read": 0,
+            "rows_removed": 9910,
+            "indexes": [
+              "idx_native_price_btree"
+            ],
+            "uses_ambit_scan": false
+          }
+        }
       },
-      "paper2_pg16": {
-        "a_ms": 70.8,
-        "a_rows": 1452,
-        "b_ms": 390.2,
-        "b_rows": 20040
+      {
+        "caller": "Store manager (mid)",
+        "modes": {
+          "full": {
+            "timed_out": false,
+            "median_ms": 0.702,
+            "planning_ms": 1.188,
+            "buffers": 134,
+            "shared_hit": 134,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "euler_only": {
+            "timed_out": false,
+            "median_ms": 11.726,
+            "planning_ms": 1.288,
+            "buffers": 3555,
+            "shared_hit": 3555,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "sort_only": {
+            "timed_out": false,
+            "median_ms": 11.059,
+            "planning_ms": 1.26,
+            "buffers": 3555,
+            "shared_hit": 3555,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "native_sql_rls": {
+            "timed_out": false,
+            "median_ms": 1291.939,
+            "planning_ms": 2.989,
+            "buffers": 1221314,
+            "shared_hit": 1197725,
+            "shared_read": 23589,
+            "rows_removed": 185246,
+            "indexes": [
+              "ambit_resources_inactive_tin_idx",
+              "ambit_role_permissions_perm_idx",
+              "idx_native_price_btree",
+              "resources_pkey"
+            ],
+            "uses_ambit_scan": false
+          },
+          "plain_rls": {
+            "timed_out": false,
+            "median_ms": 1273.105,
+            "planning_ms": 1.331,
+            "buffers": 927472,
+            "shared_hit": 927309,
+            "shared_read": 163,
+            "rows_removed": 185215,
+            "indexes": [
+              "idx_native_price_btree"
+            ],
+            "uses_ambit_scan": false
+          }
+        }
+      },
+      {
+        "caller": "Far-end store (store:200)",
+        "modes": {
+          "full": {
+            "timed_out": false,
+            "median_ms": 1.072,
+            "planning_ms": 1.317,
+            "buffers": 321,
+            "shared_hit": 321,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "euler_only": {
+            "timed_out": false,
+            "median_ms": 15.503,
+            "planning_ms": 1.294,
+            "buffers": 5529,
+            "shared_hit": 5529,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "sort_only": {
+            "timed_out": false,
+            "median_ms": 56.589,
+            "planning_ms": 1.344,
+            "buffers": 18572,
+            "shared_hit": 18572,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "native_sql_rls": {
+            "timed_out": false,
+            "median_ms": 2122.045,
+            "planning_ms": 2.974,
+            "buffers": 2022985,
+            "shared_hit": 1996290,
+            "shared_read": 26695,
+            "rows_removed": 983857,
+            "indexes": [
+              "ambit_resources_inactive_tin_idx",
+              "ambit_role_permissions_perm_idx",
+              "idx_native_price_btree",
+              "resources_pkey"
+            ],
+            "uses_ambit_scan": false
+          },
+          "plain_rls": {
+            "timed_out": false,
+            "median_ms": 6750.562,
+            "planning_ms": 1.234,
+            "buffers": 4923591,
+            "shared_hit": 4923591,
+            "shared_read": 0,
+            "rows_removed": 983826,
+            "indexes": [
+              "idx_native_price_btree"
+            ],
+            "uses_ambit_scan": false
+          }
+        }
+      },
+      {
+        "caller": "Far-end mid-tree store",
+        "modes": {
+          "full": {
+            "timed_out": false,
+            "median_ms": 1.087,
+            "planning_ms": 1.284,
+            "buffers": 540,
+            "shared_hit": 540,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "euler_only": {
+            "timed_out": false,
+            "median_ms": 58.864,
+            "planning_ms": 1.312,
+            "buffers": 18534,
+            "shared_hit": 18534,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "sort_only": {
+            "timed_out": false,
+            "median_ms": 57.8,
+            "planning_ms": 1.286,
+            "buffers": 18564,
+            "shared_hit": 18564,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "native_sql_rls": {
+            "timed_out": false,
+            "median_ms": 2120.844,
+            "planning_ms": 3.19,
+            "buffers": 2022735,
+            "shared_hit": 1996042,
+            "shared_read": 26693,
+            "rows_removed": 983608,
+            "indexes": [
+              "ambit_resources_inactive_tin_idx",
+              "ambit_role_permissions_perm_idx",
+              "idx_native_price_btree",
+              "resources_pkey"
+            ],
+            "uses_ambit_scan": false
+          },
+          "plain_rls": {
+            "timed_out": false,
+            "median_ms": 6672.629,
+            "planning_ms": 1.343,
+            "buffers": 4922341,
+            "shared_hit": 4922341,
+            "shared_read": 0,
+            "rows_removed": 983577,
+            "indexes": [
+              "idx_native_price_btree"
+            ],
+            "uses_ambit_scan": false
+          }
+        }
+      },
+      {
+        "caller": "Far-end high-tin tail",
+        "modes": {
+          "full": {
+            "timed_out": false,
+            "median_ms": 0.568,
+            "planning_ms": 1.262,
+            "buffers": 78,
+            "shared_hit": 78,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "euler_only": {
+            "timed_out": false,
+            "median_ms": 0.589,
+            "planning_ms": 1.289,
+            "buffers": 78,
+            "shared_hit": 78,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "sort_only": {
+            "timed_out": false,
+            "median_ms": 56.116,
+            "planning_ms": 1.297,
+            "buffers": 18498,
+            "shared_hit": 18498,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "native_sql_rls": {
+            "timed_out": false,
+            "median_ms": 2167.178,
+            "planning_ms": 3.033,
+            "buffers": 2018945,
+            "shared_hit": 1992266,
+            "shared_read": 26679,
+            "rows_removed": 979832,
+            "indexes": [
+              "ambit_resources_inactive_tin_idx",
+              "ambit_role_permissions_perm_idx",
+              "idx_native_price_btree",
+              "resources_pkey"
+            ],
+            "uses_ambit_scan": false
+          },
+          "plain_rls": {
+            "timed_out": false,
+            "median_ms": 6642.546,
+            "planning_ms": 1.479,
+            "buffers": 4903451,
+            "shared_hit": 4903162,
+            "shared_read": 289,
+            "rows_removed": 979801,
+            "indexes": [
+              "idx_native_price_btree"
+            ],
+            "uses_ambit_scan": false
+          }
+        }
+      },
+      {
+        "caller": "100 stores",
+        "modes": {
+          "full": {
+            "timed_out": false,
+            "median_ms": 1.391,
+            "planning_ms": 2.246,
+            "buffers": 907,
+            "shared_hit": 907,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "euler_only": {
+            "timed_out": false,
+            "median_ms": 1.387,
+            "planning_ms": 2.054,
+            "buffers": 918,
+            "shared_hit": 918,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "sort_only": {
+            "timed_out": false,
+            "median_ms": 1.388,
+            "planning_ms": 2.01,
+            "buffers": 918,
+            "shared_hit": 918,
+            "shared_read": 0,
+            "rows_removed": 0,
+            "indexes": [
+              "_ambit_cki_17217 (source: idx_bench_price_btree, forward)"
+            ],
+            "uses_ambit_scan": true
+          },
+          "native_sql_rls": {
+            "timed_out": false,
+            "median_ms": 12352.912,
+            "planning_ms": 2.829,
+            "buffers": 1037537,
+            "shared_hit": 1025178,
+            "shared_read": 12359,
+            "rows_removed": 1776,
+            "indexes": [
+              "ambit_resources_inactive_tin_idx",
+              "ambit_role_permissions_perm_idx",
+              "idx_native_price_btree",
+              "resources_pkey"
+            ],
+            "uses_ambit_scan": false
+          },
+          "plain_rls": {
+            "timed_out": false,
+            "median_ms": 13.421,
+            "planning_ms": 0.352,
+            "buffers": 9706,
+            "shared_hit": 9706,
+            "shared_read": 0,
+            "rows_removed": 1745,
+            "indexes": [
+              "idx_native_price_btree"
+            ],
+            "uses_ambit_scan": false
+          }
+        }
       }
-    },
-    {
-      "caller": "Far end (chain:50)",
-      "visible_rows": 20000,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 0.851,
-        "planning_ms": 0.034,
-        "shared_hit": 167,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist"
-        ],
-        "runs": 7
-      },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 19339.109,
-        "planning_ms": 0.06,
-        "shared_hit": 5886885,
-        "shared_read": 738,
-        "rows_removed": 980000,
-        "indexes": [
-          "idx_bench_price_btree"
-        ],
-        "runs": 1
-      },
-      "paper2_pg16": {
-        "a_ms": 44208.0,
-        "a_rows": 980020,
-        "b_ms": 16.4,
-        "b_rows": 80
-      }
-    },
-    {
-      "caller": "Scoped store manager",
-      "visible_rows": 100,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 3.871,
-        "planning_ms": 0.044,
-        "shared_hit": 1530,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist",
-          "idx_bench_store_price_btree"
-        ],
-        "runs": 7
-      },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 0.808,
-        "planning_ms": 0.034,
-        "shared_hit": 152,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_store_price_btree"
-        ],
-        "runs": 7
-      },
-      "paper2_pg16": {
-        "a_ms": 5.4,
-        "a_rows": 20,
-        "b_ms": 12.8,
-        "b_rows": 40
-      }
-    },
-    {
-      "caller": "Scoped DB role (store:5000)",
-      "visible_rows": 100,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 1.113,
-        "planning_ms": 0.037,
-        "shared_hit": 357,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist"
-        ],
-        "runs": 7
-      },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 3613.224,
-        "planning_ms": 0.027,
-        "shared_hit": 1106644,
-        "shared_read": 0,
-        "rows_removed": 184185,
-        "indexes": [
-          "idx_bench_price_btree"
-        ],
-        "runs": 1
-      },
-      "paper2_pg16": null
-    }
-  ],
-  "rq3_sweep": [
-    {
-      "stores": 1,
-      "visible_rows": 100,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 1.221,
-        "planning_ms": 0.036,
-        "shared_hit": 352,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist"
-        ],
-        "runs": 7
-      },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 3540.173,
-        "planning_ms": 0.028,
-        "shared_hit": 1106644,
-        "shared_read": 0,
-        "rows_removed": 184185,
-        "indexes": [
-          "idx_bench_price_btree"
-        ],
-        "runs": 1
-      },
-      "paper2_pg16": {
-        "a_ms": 11707.8,
-        "a_rows": 193501,
-        "b_ms": 15.5,
-        "b_rows": 80
-      }
-    },
-    {
-      "stores": 10,
-      "visible_rows": 1000,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 1.321,
-        "planning_ms": 0.044,
-        "shared_hit": 287,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist"
-        ],
-        "runs": 7
-      },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 361.971,
-        "planning_ms": 0.039,
-        "shared_hit": 111824,
-        "shared_read": 0,
-        "rows_removed": 18582,
-        "indexes": [
-          "idx_bench_price_btree"
-        ],
-        "runs": 7
-      },
-      "paper2_pg16": {
-        "a_ms": 1295.4,
-        "a_rows": 19481,
-        "b_ms": 16.3,
-        "b_rows": 440
-      }
-    },
-    {
-      "stores": 45,
-      "visible_rows": 4500,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 1.321,
-        "planning_ms": 0.041,
-        "shared_hit": 396,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist"
-        ],
-        "runs": 7
-      },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 168.857,
-        "planning_ms": 0.034,
-        "shared_hit": 54016,
-        "shared_read": 0,
-        "rows_removed": 8935,
-        "indexes": [
-          "idx_bench_price_btree"
-        ],
-        "runs": 7
-      },
-      "paper2_pg16": {
-        "a_ms": 204.3,
-        "a_rows": 3825,
-        "b_ms": 17.8,
-        "b_rows": 1840
-      }
-    },
-    {
-      "stores": 100,
-      "visible_rows": 10000,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 1.439,
-        "planning_ms": 0.043,
-        "shared_hit": 596,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist"
-        ],
-        "runs": 7
-      },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 41.98,
-        "planning_ms": 0.037,
-        "shared_hit": 13136,
-        "shared_read": 0,
-        "rows_removed": 2093,
-        "indexes": [
-          "idx_bench_price_btree"
-        ],
-        "runs": 7
-      },
-      "paper2_pg16": {
-        "a_ms": 105.5,
-        "a_rows": 1928,
-        "b_ms": 20.2,
-        "b_rows": 4040
-      }
-    },
-    {
-      "stores": 500,
-      "visible_rows": 50000,
-      "ambit_gist": {
-        "timed_out": false,
-        "median_ms": 2.708,
-        "planning_ms": 0.041,
-        "shared_hit": 2173,
-        "shared_read": 0,
-        "rows_removed": 0,
-        "indexes": [
-          "idx_bench_price_gist"
-        ],
-        "runs": 7
-      },
-      "plain_rls": {
-        "timed_out": false,
-        "median_ms": 9.001,
-        "planning_ms": 0.032,
-        "shared_hit": 4244,
-        "shared_read": 0,
-        "rows_removed": 347,
-        "indexes": [
-          "idx_bench_price_btree"
-        ],
-        "runs": 7
-      },
-      "paper2_pg16": {
-        "a_ms": 24.0,
-        "a_rows": 367,
-        "b_ms": 38.9,
-        "b_rows": 20040
-      }
-    }
-  ],
-  "writes": {
-    "insert_1_product_ms": 2.99,
-    "insert_1000_products_ms": 3433.29,
-    "move_region_123_ms": 480.64,
-    "move_region_products": 2000,
-    "post_move_chain7_visible": 22000,
-    "paper2_pg16": {
-      "insert_1_no_proj_ms": 1.4,
-      "insert_1_3_proj_ms": 5.7,
-      "insert_1000_no_proj_ms": 211.8,
-      "insert_1000_3_proj_ms": 635.6,
-      "move_region_no_proj_ms": 5.2,
-      "move_region_3_proj_ms": 501.0
+    ],
+    "writes": {
+      "track1_insert_1_ms": 3.8,
+      "insert_1_ms": 6.42,
+      "insert_1000_tx_ms": 2481.88,
+      "concurrent_8w_400rows_wall_ms": 386.39,
+      "concurrent_8w_rows_per_sec": 1035.2,
+      "concurrent_8w_worker_median_ms": 360.48,
+      "move_subtree_id": "region:125",
+      "move_expected_products": 2000,
+      "move_subtree_ms": 1630.95
     }
   }
 }

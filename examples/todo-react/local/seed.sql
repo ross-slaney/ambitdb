@@ -14,36 +14,19 @@ END $$;
 SELECT ambit.register_db_role('postgrest_api', 'delegate');
 
 -- Two isolated orgs live directly in ambit.resources (no shadow orgs/tenants table)
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM ambit.resources WHERE id = 'org:acme') THEN
-        PERFORM ambit.create_resource('org:acme', NULL, 'org', 'Acme Corp');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM ambit.resources WHERE id = 'org:globex') THEN
-        PERFORM ambit.create_resource('org:globex', NULL, 'org', 'Globex Corp');
-    END IF;
-END $$;
+SELECT ambit.ensure_resource('org:acme',   'org', NULL, 'Acme Corp');
+SELECT ambit.ensure_resource('org:globex', 'org', NULL, 'Globex Corp');
 
--- Demo principals (matching sub claims from local/dev-oidc/)
-INSERT INTO ambit.principals (id, principal_type, display_name) VALUES
-    ('user:alice',   'user', 'Alice Chen'),
-    ('user:bob',     'user', 'Bob Ortiz'),
-    ('user:carol',   'user', 'Carol Patel'),
-    ('user:mallory', 'user', 'Mallory Vance')
-ON CONFLICT (id) DO UPDATE SET display_name = EXCLUDED.display_name;
+-- Demo principals (matching sub claims from local/dev-oidc/) + role grants
+SELECT ambit.upsert_principal('user:alice',   'user', 'Alice Chen',    true);
+SELECT ambit.upsert_principal('user:bob',     'user', 'Bob Ortiz',     true);
+SELECT ambit.upsert_principal('user:carol',   'user', 'Carol Patel',   true);
+SELECT ambit.upsert_principal('user:mallory', 'user', 'Mallory Vance', true);
 
-INSERT INTO ambit.grants (subject_id, role_id, resource_id)
-SELECT v.subject_id, v.role_id, v.resource_id
-FROM (VALUES
-    ('user:alice',   'org_admin',  'org:acme'),
-    ('user:bob',     'org_member', 'org:acme'),
-    ('user:carol',   'org_member', 'org:acme'),
-    ('user:mallory', 'org_admin',  'org:globex')
-) AS v(subject_id, role_id, resource_id)
-WHERE NOT EXISTS (
-    SELECT 1 FROM ambit.grants g
-    WHERE g.subject_id = v.subject_id AND g.role_id = v.role_id AND g.resource_id = v.resource_id
-);
+SELECT ambit.grant_role('user:alice',   'org_admin',  'org:acme');
+SELECT ambit.grant_role('user:bob',     'org_member', 'org:acme');
+SELECT ambit.grant_role('user:carol',   'org_member', 'org:acme');
+SELECT ambit.grant_role('user:mallory', 'org_admin',  'org:globex');
 
 -- Teammate directory entries attached directly to org:* via resource_id
 INSERT INTO public.org_directory (resource_id, user_id, email, display_name) VALUES
@@ -60,8 +43,7 @@ DECLARE
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM ambit.resources WHERE id = 'list:acme_launch') THEN
         PERFORM ambit.create_resource('list:acme_launch', 'org:acme', 'list', 'Acme Q4 Launch');
-        INSERT INTO ambit.grants (subject_id, role_id, resource_id)
-        VALUES ('user:alice', 'list_owner', 'list:acme_launch');
+        PERFORM ambit.grant_role('user:alice', 'list_owner', 'list:acme_launch');
 
         INSERT INTO public.lists (resource_id, title, created_by)
         VALUES ('list:acme_launch', 'Acme Q4 Launch', 'user:alice')
@@ -76,8 +58,7 @@ BEGIN
 
     IF NOT EXISTS (SELECT 1 FROM ambit.resources WHERE id = 'list:globex_secret') THEN
         PERFORM ambit.create_resource('list:globex_secret', 'org:globex', 'list', 'Globex Acquisition Plan');
-        INSERT INTO ambit.grants (subject_id, role_id, resource_id)
-        VALUES ('user:mallory', 'list_owner', 'list:globex_secret');
+        PERFORM ambit.grant_role('user:mallory', 'list_owner', 'list:globex_secret');
 
         INSERT INTO public.lists (resource_id, title, created_by)
         VALUES ('list:globex_secret', 'Globex Acquisition Plan (Confidential)', 'user:mallory')
@@ -88,3 +69,9 @@ BEGIN
             (v_list_id, 'item:globex_1', 'Finalize confidential term sheet', 'user:mallory');
     END IF;
 END $$;
+
+ANALYZE public.org_directory;
+ANALYZE public.lists;
+ANALYZE public.items;
+ANALYZE ambit.resources;
+ANALYZE ambit.grants;

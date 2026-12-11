@@ -2,14 +2,16 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-IMAGE="${AMBIT_IMAGE:-ambitdb:dev}"
-CONTAINER="ambitdb-suite-$$"
-PORT="${BENCH_PG_PORT:-55434}"
+IMAGE="${AMBIT_IMAGE:-ambitdb:v060}"
+CONTAINER="${AMBIT_CONTAINER:-ambit_bench_v060}"
+PORT="${BENCH_PG_PORT:-15439}"
 
 cleanup() {
-    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    docker rm -fv "$CONTAINER" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+
+cleanup
 
 echo "Starting multi-axis suite container ($IMAGE) on port $PORT..."
 docker run -d \
@@ -22,6 +24,8 @@ docker run -d \
     -c work_mem=64MB \
     -c maintenance_work_mem=512MB \
     -c effective_cache_size=2GB \
+    -c max_wal_size=2GB \
+    -c checkpoint_timeout=30min \
     -c max_connections=100 \
     >/dev/null
 

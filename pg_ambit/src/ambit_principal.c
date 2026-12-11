@@ -6,6 +6,7 @@
 
 #include "access/xact.h"
 #include "catalog/pg_authid.h"
+#include "catalog/pg_database.h"
 #include "catalog/pg_type.h"
 #include "utils/acl.h"
 #include "utils/guc.h"
@@ -53,7 +54,9 @@ typedef struct AmbitPrincipalSubxact
 static AmbitPrincipalSubxact *g_principal_subxact_stack = NULL;
 
 static bool g_refreshing_keys = false;
+static bool g_in_index_sync = false;
 static bool g_in_tree_maintenance = false;
+static char g_reparenting_res_id[AMBIT_MAX_PRINCIPAL_LEN] = {0};
 
 /* Per-command role cache (cleared on every transaction end and command change) */
 static Oid           g_cached_role_oid = InvalidOid;
@@ -66,6 +69,11 @@ PG_FUNCTION_INFO_V1(ambit_set_principal);
 PG_FUNCTION_INFO_V1(ambit_current_principal);
 PG_FUNCTION_INFO_V1(ambit_is_owner);
 PG_FUNCTION_INFO_V1(ambit_is_refreshing_keys_sql);
+PG_FUNCTION_INFO_V1(ambit_set_refreshing_keys_sql);
+PG_FUNCTION_INFO_V1(ambit_is_in_index_sync_sql);
+PG_FUNCTION_INFO_V1(ambit_set_in_index_sync_sql);
+PG_FUNCTION_INFO_V1(ambit_require_admin_sql);
+PG_FUNCTION_INFO_V1(ambit_invalidate_caches_sql);
 
 bool
 ambit_extension_installed(void)
@@ -105,7 +113,9 @@ ambit_principal_xact_reset(void)
     g_action_depth = 0;
     g_principal_subxact_stack = NULL;
     g_refreshing_keys = false;
+    g_in_index_sync = false;
     g_in_tree_maintenance = false;
+    g_reparenting_res_id[0] = '\0';
     g_cached_role_valid = false;
 }
 
@@ -169,8 +179,12 @@ ambit_principal_subxact_callback(SubXactEvent event,
         {
             ambit_intervals_xact_reset();
             ambit_policy_xact_reset();
+            ambit_gist_xact_reset();
+            ambit_planner_xact_reset();
         }
 
+        g_refreshing_keys = false;
+        g_in_index_sync = false;
         g_cached_role_valid = false;
     }
 }
@@ -376,6 +390,18 @@ ambit_set_refreshing_keys(bool val)
 }
 
 bool
+ambit_is_in_index_sync(void)
+{
+    return g_in_index_sync;
+}
+
+void
+ambit_set_in_index_sync(bool val)
+{
+    g_in_index_sync = val;
+}
+
+bool
 ambit_is_in_tree_maintenance(void)
 {
     return g_in_tree_maintenance;
@@ -385,6 +411,21 @@ void
 ambit_set_in_tree_maintenance(bool val)
 {
     g_in_tree_maintenance = val;
+}
+
+const char *
+ambit_get_reparenting_res_id(void)
+{
+    return (g_reparenting_res_id[0] != '\0') ? g_reparenting_res_id : NULL;
+}
+
+void
+ambit_set_reparenting_res_id(const char *res_id)
+{
+    if (res_id != NULL && res_id[0] != '\0')
+        strlcpy(g_reparenting_res_id, res_id, sizeof(g_reparenting_res_id));
+    else
+        g_reparenting_res_id[0] = '\0';
 }
 
 void
@@ -416,15 +457,29 @@ ambit_lookup_role_by_oid(Oid role_oid, AmbitRoleInfo *info)
     ambit_sys_enter(&sys_ctx);
     PG_TRY();
     {
+        Oid  ambit_nsp = get_namespace_oid("ambit", true);
+        Oid  dr_relid = OidIsValid(ambit_nsp) ? get_relname_relid("db_roles", ambit_nsp) : InvalidOid;
+        bool has_ro_col = (OidIsValid(dr_relid) && get_attnum(dr_relid, "read_only") != InvalidAttrNumber);
+
         if (SPI_connect() != SPI_OK_CONNECT)
             elog(ERROR, "ambit: SPI_connect failed in role lookup");
 
         argvals[0] = CStringGetTextDatum(role_name);
 
-        ret = SPI_execute_with_args(
-            "SELECT mode, principal_id, allowed_scope_resource_id "
-            "FROM ambit.db_roles WHERE pg_role = $1",
-            1, argtypes, argvals, argnulls, true, 1);
+        if (has_ro_col)
+        {
+            ret = SPI_execute_with_args(
+                "SELECT mode, principal_id, allowed_scope_resource_id, read_only "
+                "FROM ambit.db_roles WHERE pg_role = $1",
+                1, argtypes, argvals, argnulls, true, 1);
+        }
+        else
+        {
+            ret = SPI_execute_with_args(
+                "SELECT mode, principal_id, allowed_scope_resource_id "
+                "FROM ambit.db_roles WHERE pg_role = $1",
+                1, argtypes, argvals, argnulls, true, 1);
+        }
 
         if (ret != SPI_OK_SELECT)
             elog(ERROR, "ambit: failed to query ambit.db_roles");
@@ -467,8 +522,16 @@ ambit_lookup_role_by_oid(Oid role_oid, AmbitRoleInfo *info)
                 info->has_allowed_scope = true;
                 pfree(sc);
             }
+
+            if (has_ro_col)
+            {
+                d = SPI_getbinval(tup, tupdesc, 4, &isnull);
+                info->read_only = (!isnull && DatumGetBool(d));
+            }
         }
-        else if (superuser_arg(role_oid))
+        else if (superuser_arg(role_oid) ||
+                 (OidIsValid(MyDatabaseId) &&
+                  object_ownercheck(DatabaseRelationId, MyDatabaseId, role_oid)))
         {
             info->mode = AMBIT_ROLE_ADMIN;
         }
@@ -701,4 +764,47 @@ Datum
 ambit_is_refreshing_keys_sql(PG_FUNCTION_ARGS)
 {
     PG_RETURN_BOOL(g_refreshing_keys);
+}
+
+Datum
+ambit_set_refreshing_keys_sql(PG_FUNCTION_ARGS)
+{
+    ambit_require_admin("ambit_sys.set_refreshing_keys");
+    g_refreshing_keys = (!PG_ARGISNULL(0) && PG_GETARG_BOOL(0));
+    PG_RETURN_VOID();
+}
+
+Datum
+ambit_is_in_index_sync_sql(PG_FUNCTION_ARGS)
+{
+    PG_RETURN_BOOL(g_in_index_sync);
+}
+
+Datum
+ambit_set_in_index_sync_sql(PG_FUNCTION_ARGS)
+{
+    ambit_require_admin("ambit_sys.set_in_index_sync");
+    g_in_index_sync = (!PG_ARGISNULL(0) && PG_GETARG_BOOL(0));
+    PG_RETURN_VOID();
+}
+
+Datum
+ambit_require_admin_sql(PG_FUNCTION_ARGS)
+{
+    char *fn = PG_ARGISNULL(0) ? pstrdup("ambit") : text_to_cstring(PG_GETARG_TEXT_PP(0));
+    ambit_require_admin(fn);
+    pfree(fn);
+    PG_RETURN_VOID();
+}
+
+Datum
+ambit_invalidate_caches_sql(PG_FUNCTION_ARGS)
+{
+    ambit_require_admin("ambit_sys.invalidate_caches");
+    ambit_intervals_xact_reset();
+    ambit_policy_xact_reset();
+    ambit_gist_xact_reset();
+    ambit_planner_xact_reset();
+    g_cached_role_valid = false;
+    PG_RETURN_VOID();
 }

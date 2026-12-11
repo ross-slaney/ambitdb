@@ -217,7 +217,7 @@ for idx, caption, code in algorithms:
     )
     tex = tex.replace(f"ALGPLACEHOLDER{idx}", block)
 
-# ---- Charts (pgfplots) built verbatim from verified benchmark snapshots ----
+# ---- Charts (pgfplots) built verbatim from verified benchmark snapshot 04_two_track_v060 ----
 charts = {
     # Page-1 Hero Figure: TWO stacked graphs comparing PostgreSQL RLS vs. our GiST index
     "rlshero": r"""
@@ -228,7 +228,7 @@ charts = {
     name=topplot,
     title={(a) 1,000,000 products, first page of 20 (ms, log scale)},
     title style={font=\footnotesize, yshift=-3pt},
-    ybar, bar width=5.5pt, ymode=log, log origin=infty, ymin=0.2, ymax=60000,
+    ybar, bar width=5.5pt, ymode=log, log origin=infty, ymin=0.2, ymax=20000,
     symbolic x coords={Admin,Region,Store,Mid-tree far,Tail chain},
     xtick=data, x tick label style={rotate=20, anchor=east, font=\scriptsize},
     ylabel={Latency (ms)}, width=0.96\columnwidth, height=3.85cm,
@@ -237,10 +237,10 @@ charts = {
     every axis label/.style={font=\footnotesize}, every tick label/.style={font=\scriptsize},
 ]
 \addplot[fill=red!60!black, draw=red!60!black] coordinates {
-    (Admin,0.925) (Region,199.591) (Store,3852.014) (Mid-tree far,20493.280) (Tail chain,20159.665)
+    (Admin,1.077) (Region,70.008) (Store,1283.693) (Mid-tree far,6797.004) (Tail chain,6675.474)
 };
 \addplot[fill=blue!65!black, draw=blue!65!black] coordinates {
-    (Admin,0.724) (Region,0.547) (Store,0.614) (Mid-tree far,0.906) (Tail chain,0.383)
+    (Admin,0.542) (Region,0.648) (Store,0.675) (Mid-tree far,1.209) (Tail chain,0.547)
 };
 \legend{PostgreSQL RLS (B-tree), Subtree-aware GiST (ours)}
 \end{axis}
@@ -251,15 +251,15 @@ charts = {
     title style={font=\footnotesize, yshift=-3pt},
     xlabel={Table size $N$ (products)}, ylabel={Latency (ms)},
     width=0.96\columnwidth, height=3.85cm, grid=major, grid style={gray!15},
-    xmin=8000, xmax=1300000, ymin=0.2, ymax=45000,
+    xmin=8000, xmax=1300000, ymin=0.2, ymax=15000,
     xtick={10000,100000,1000000}, xticklabels={10k,100k,1M},
     legend style={font=\tiny, at={(0.97,0.34)}, anchor=east, legend columns=1, fill=white, fill opacity=0.9, text opacity=1},
     every axis label/.style={font=\footnotesize}, every tick label/.style={font=\scriptsize},
 ]
-\addplot[color=red!65!black, thick, mark=square*] coordinates {(10000,144.259) (100000,1863.367) (1000000,20493.280)};
-\addplot[color=red!45!orange, thick, dashed, mark=triangle*] coordinates {(10000,30.454) (100000,360.264) (1000000,3852.014)};
-\addplot[color=blue!65!black, thick, mark=*] coordinates {(10000,0.371) (100000,0.442) (1000000,0.906)};
-\addplot[color=green!55!black, thick, dashed, mark=diamond*] coordinates {(10000,0.438) (100000,0.529) (1000000,0.614)};
+\addplot[color=red!65!black, thick, mark=square*] coordinates {(10000,27.137) (100000,377.470) (1000000,6797.004)};
+\addplot[color=red!45!orange, thick, dashed, mark=triangle*] coordinates {(10000,5.829) (100000,82.450) (1000000,1283.693)};
+\addplot[color=blue!65!black, thick, mark=*] coordinates {(10000,0.396) (100000,0.457) (1000000,1.209)};
+\addplot[color=green!55!black, thick, dashed, mark=diamond*] coordinates {(10000,0.490) (100000,0.479) (1000000,0.675)};
 \legend{RLS (mid-tree far), RLS (uniform store), GiST (mid-tree far), GiST (uniform store)}
 \end{loglogaxis}
 \end{tikzpicture}
@@ -281,16 +281,16 @@ charts = {
     every axis label/.style={font=\small}, every tick label/.style={font=\scriptsize},
 ]
 \addplot[fill=red!60!black, draw=red!60!black] coordinates {
-    (Region,49786) (Uniform store,927687) (Mid-tree far,4925935) (Tail chain,4907116)
+    (Region,49751) (Uniform store,927472) (Mid-tree far,4922341) (Tail chain,4903451)
 };
 \addplot[fill=gray!55, draw=gray!70!black] coordinates {
-    (Region,234) (Uniform store,2497) (Mid-tree far,12142) (Tail chain,12095)
+    (Region,260) (Uniform store,3555) (Mid-tree far,18564) (Tail chain,18498)
 };
 \addplot[fill=orange!75!black, draw=orange!75!black] coordinates {
-    (Region,234) (Uniform store,2497) (Mid-tree far,12117) (Tail chain,109)
+    (Region,260) (Uniform store,3555) (Mid-tree far,18534) (Tail chain,78)
 };
 \addplot[fill=blue!65!black, draw=blue!65!black] coordinates {
-    (Region,137) (Uniform store,165) (Mid-tree far,498) (Tail chain,109)
+    (Region,107) (Uniform store,134) (Mid-tree far,540) (Tail chain,78)
 };
 \legend{Plain RLS, GiST sort-only, GiST Euler-only, GiST full (Euler+Bloom)}
 \end{axis}
@@ -304,17 +304,17 @@ charts = {
 \centering
 \begin{tikzpicture}
 \begin{loglogaxis}[
-    xlabel={Number of granted scopes $k$}, ylabel={Median latency (ms)},
+    xlabel={Number of granted stores $k$}, ylabel={Median latency (ms)},
     width=0.96\columnwidth, height=5.0cm, grid=major, grid style={gray!20},
-    xmin=0.8, xmax=15000, ymin=0.2, ymax=800,
-    xtick={1,10,100,1000,10000}, xticklabels={1,10,100,1k,10k},
+    xmin=0.8, xmax=700, ymin=0.3, ymax=100,
+    xtick={1,8,64,256,500}, xticklabels={1,8,64,256,500},
     legend style={font=\scriptsize, at={(0.5,1.03)}, anchor=south, legend columns=1},
     every axis label/.style={font=\small}, every tick label/.style={font=\scriptsize},
 ]
-\addplot[color=gray!65!black, thick, dashed, mark=square*] coordinates {(1,15.5) (10,16.3) (45,17.8) (100,20.2) (500,38.9) (10000,390.2)};
-\addplot[color=orange!75!black, thick, dotted, mark=triangle*] coordinates {(1,1.132) (10,1.574) (50,1.291) (100,1.457) (200,1.874) (500,2.642) (10000,59.794)};
-\addplot[color=blue!65!black, thick, mark=*] coordinates {(1,0.617) (10,0.735) (50,0.742) (100,0.589) (200,0.722) (500,0.621) (10000,1.723)};
-\legend{Ancestor projections [@projections], Unsorted GiST + generic planner, Sorted GiST + custom selectivity}
+\addplot[color=gray!65!black, thick, dashed, mark=square*] coordinates {(1,15.5) (10,16.3) (45,17.8) (100,20.2) (500,38.9)};
+\addplot[color=teal!75!black, thick, dotted, mark=triangle*] coordinates {(1,1.672) (8,1.800) (10,1.889) (50,2.611) (64,2.888) (100,3.273) (200,4.610) (256,5.146) (500,8.358)};
+\addplot[color=blue!65!black, thick, mark=*] coordinates {(1,0.683) (8,0.734) (10,0.738) (50,1.006) (64,1.119) (100,1.326) (200,1.928) (256,2.444) (500,3.753)};
+\legend{Ancestor projections [@projections], Plain-SQL Track 1 (stateless visible), Plain-SQL Track 2 (FORCE RLS)}
 \end{loglogaxis}
 \end{tikzpicture}
 \caption{CAPTION}

@@ -76,6 +76,24 @@ public static class AmbitDbContextExtensions
         public bool Allowed { get; set; }
     }
 
+    internal sealed class PrincipalLoginRow
+    {
+        public string PgRole { get; set; } = string.Empty;
+        public string Password { get; set; } = string.Empty;
+        public string PrincipalId { get; set; } = string.Empty;
+        public string? ScopeResourceId { get; set; }
+    }
+
+    internal sealed class MyGrantRow
+    {
+        public string Id { get; set; } = string.Empty;
+        public string SubjectId { get; set; } = string.Empty;
+        public string RoleId { get; set; } = string.Empty;
+        public string ResourceId { get; set; } = string.Empty;
+        public DateTimeOffset? ValidFrom { get; set; }
+        public DateTimeOffset? ValidUntil { get; set; }
+    }
+
     /// <summary>
     /// Executes a registered AmbitDB action (<c>SELECT ambit.run($1, $2::jsonb)</c>) within the ambient
     /// principal/transaction and deserializes the JSONB result to <typeparamref name="TResult"/>.
@@ -596,5 +614,325 @@ public static class AmbitDbContextExtensions
             await tx.CommitAsync(ct).ConfigureAwait(false);
             return result;
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    // =========================================================================
+    // Track 1 Stateless Point Checks, Batch Checks & Schema/Role Bootstrap
+    // =========================================================================
+
+    /// <summary>
+    /// Statelessly evaluates <c>ambit.allows(principalId, permission, resourceId)</c> in a single SQL round-trip
+    /// (resolving <paramref name="principalId"/>, active group memberships, expiration, and resource hierarchy in C).
+    /// </summary>
+    public static async Task<bool> AllowsAsync(
+        this DbContext dbContext,
+        string principalId,
+        string permission,
+        string resourceId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        if (string.IsNullOrWhiteSpace(principalId)
+            || string.IsNullOrWhiteSpace(permission)
+            || string.IsNullOrWhiteSpace(resourceId))
+        {
+            return false;
+        }
+
+        var pPrincipal = new NpgsqlParameter("p_principal", NpgsqlDbType.Text) { Value = principalId };
+        var pPerm = new NpgsqlParameter("p_perm", NpgsqlDbType.Text) { Value = permission };
+        var pRes = new NpgsqlParameter("p_res", NpgsqlDbType.Text) { Value = resourceId };
+
+        var rows = await dbContext.Database
+            .SqlQueryRaw<bool>(
+                "SELECT ambit.allows(@p_principal, @p_perm, @p_res) AS \"Value\"",
+                pPrincipal,
+                pPerm,
+                pRes)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        return rows.Count > 0 && rows[0];
+    }
+
+    /// <summary>
+    /// Statelessly evaluates the Cartesian matrix of <paramref name="permissions"/> x <paramref name="resourceIds"/>
+    /// for <paramref name="principalId"/> in a single SQL round-trip via <c>ambit.allows_batch</c>.
+    /// </summary>
+    public static async Task<AmbitPermissionMatrix> AllowsBatchAsync(
+        this DbContext dbContext,
+        string principalId,
+        IReadOnlyList<string> permissions,
+        IReadOnlyList<string> resourceIds,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        ArgumentNullException.ThrowIfNull(permissions);
+        ArgumentNullException.ThrowIfNull(resourceIds);
+
+        if (string.IsNullOrWhiteSpace(principalId))
+            return AmbitPermissionMatrix.Empty;
+
+        var uniquePerms = permissions
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        var uniqueResources = resourceIds
+            .Where(r => !string.IsNullOrWhiteSpace(r))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        if (uniquePerms.Length == 0 || uniqueResources.Length == 0)
+            return AmbitPermissionMatrix.Empty;
+
+        var pPrincipal = new NpgsqlParameter("p_principal", NpgsqlDbType.Text) { Value = principalId };
+        var pPerms = new NpgsqlParameter("p_perms", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = uniquePerms };
+        var pResources = new NpgsqlParameter("p_resources", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = uniqueResources };
+
+        var rows = await dbContext.Database
+            .SqlQueryRaw<CanBatchRow>(
+                """
+                SELECT permission AS "PermissionKey", resource_id AS "ResourceId", allowed AS "Allowed"
+                FROM ambit.allows_batch(@p_principal, @p_perms, @p_resources)
+                """,
+                pPrincipal,
+                pPerms,
+                pResources)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var map = new Dictionary<(string PermissionKey, string ResourceId), bool>(rows.Count);
+        foreach (var row in rows)
+            map[(row.PermissionKey, row.ResourceId)] = row.Allowed;
+
+        return new AmbitPermissionMatrix(map);
+    }
+
+    /// <summary>
+    /// Idempotently registers or updates a resource type in <c>ambit.resource_types</c> via
+    /// <c>ambit.define_resource_type</c>.
+    /// </summary>
+    public static Task DefineResourceTypeAsync(
+        this DbContext dbContext,
+        string typeKey,
+        IReadOnlyList<string>? allowedParents = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        ArgumentException.ThrowIfNullOrWhiteSpace(typeKey);
+
+        var pId = new NpgsqlParameter("p_id", NpgsqlDbType.Text) { Value = typeKey };
+        var pParents = new NpgsqlParameter("p_parents", NpgsqlDbType.Array | NpgsqlDbType.Text)
+        {
+            Value = allowedParents is null ? Array.Empty<string>() : allowedParents.ToArray()
+        };
+
+        return dbContext.Database.ExecuteSqlRawAsync(
+            "SELECT ambit.define_resource_type(@p_id, @p_parents);",
+            [pId, pParents],
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Idempotently defines or updates a role and its permissions in <c>ambit.roles</c> / <c>ambit.role_permissions</c>
+    /// via <c>ambit.define_role</c>.
+    /// </summary>
+    public static Task DefineRoleAsync(
+        this DbContext dbContext,
+        string roleKey,
+        IReadOnlyList<string> permissionKeys,
+        string? displayName = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        ArgumentException.ThrowIfNullOrWhiteSpace(roleKey);
+        ArgumentNullException.ThrowIfNull(permissionKeys);
+
+        var perms = permissionKeys
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        var pRole = new NpgsqlParameter("p_role", NpgsqlDbType.Text) { Value = roleKey };
+        var pPerms = new NpgsqlParameter("p_perms", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = perms };
+        var pName = new NpgsqlParameter("p_name", NpgsqlDbType.Text)
+        {
+            Value = (object?)displayName ?? DBNull.Value
+        };
+
+        return dbContext.Database.ExecuteSqlRawAsync(
+            "SELECT ambit.define_role(@p_role, @p_perms, @p_name);",
+            [pRole, pPerms, pName],
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Registers <paramref name="tableName"/> as a Track 1 AmbitDB resource table via <c>ambit.index_table</c>
+    /// (auto-mirroring normal sort indexes into single-copy Subtree-Aware Sort+Bloom indexes without enabling RLS).
+    /// </summary>
+    public static Task IndexTableAsync(
+        this DbContext dbContext,
+        string tableName,
+        string resourceColumn = "resource_id",
+        string? resourceType = null,
+        bool ownsResource = false,
+        string? parentColumn = null,
+        string? parentTable = null,
+        string? creatorRoleKey = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(resourceColumn);
+
+        var parameters = new object[]
+        {
+            new NpgsqlParameter("p_table", NpgsqlDbType.Text) { Value = tableName },
+            new NpgsqlParameter("p_res_col", NpgsqlDbType.Text) { Value = resourceColumn },
+            new NpgsqlParameter("p_res_type", NpgsqlDbType.Text) { Value = (object?)resourceType ?? DBNull.Value },
+            new NpgsqlParameter("p_owns", NpgsqlDbType.Boolean) { Value = ownsResource },
+            new NpgsqlParameter("p_parent_col", NpgsqlDbType.Text) { Value = (object?)parentColumn ?? DBNull.Value },
+            new NpgsqlParameter("p_parent_tbl", NpgsqlDbType.Text) { Value = (object?)parentTable ?? DBNull.Value },
+            new NpgsqlParameter("p_creator_role", NpgsqlDbType.Text) { Value = (object?)creatorRoleKey ?? DBNull.Value }
+        };
+
+        return dbContext.Database.ExecuteSqlRawAsync(
+            """
+            SELECT ambit.index_table(
+                p_table           => @p_table::regclass,
+                p_resource_column => @p_res_col,
+                p_resource_type   => @p_res_type,
+                p_owns_resource   => @p_owns,
+                p_parent_column   => @p_parent_col,
+                p_parent_table    => CASE WHEN @p_parent_tbl IS NULL THEN NULL ELSE @p_parent_tbl::regclass END,
+                p_creator_role    => @p_creator_role);
+            """,
+            parameters,
+            cancellationToken);
+    }
+
+    // =========================================================================
+    // Track 2 Per-Principal Logins & Self-Introspection Helpers
+    // =========================================================================
+
+    /// <summary>
+    /// Mints or rotates a dedicated PostgreSQL login role bound 1-to-1 to <paramref name="principalId"/>
+    /// (optionally capped to <paramref name="scopeResourceId"/> and/or <paramref name="readOnly"/>) via
+    /// <c>ambit.create_principal_login</c>.
+    /// </summary>
+    public static async Task<AmbitPrincipalLogin> CreatePrincipalLoginAsync(
+        this DbContext dbContext,
+        string principalId,
+        string? password = null,
+        string? scopeResourceId = null,
+        bool readOnly = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        ArgumentException.ThrowIfNullOrWhiteSpace(principalId);
+
+        var pPrincipal = new NpgsqlParameter("p_principal", NpgsqlDbType.Text) { Value = principalId };
+        var pPassword = new NpgsqlParameter("p_password", NpgsqlDbType.Text)
+        {
+            Value = (object?)password ?? DBNull.Value
+        };
+        var pScope = new NpgsqlParameter("p_scope", NpgsqlDbType.Text)
+        {
+            Value = (object?)scopeResourceId ?? DBNull.Value
+        };
+        var pReadOnly = new NpgsqlParameter("p_readonly", NpgsqlDbType.Boolean) { Value = readOnly };
+
+        var rows = await dbContext.Database
+            .SqlQueryRaw<PrincipalLoginRow>(
+                """
+                SELECT pg_role AS "PgRole",
+                       password AS "Password",
+                       principal_id AS "PrincipalId",
+                       scope_resource_id AS "ScopeResourceId"
+                FROM ambit.create_principal_login(
+                    p_principal_id      => @p_principal,
+                    p_password          => @p_password,
+                    p_scope_resource_id => @p_scope,
+                    p_read_only         => @p_readonly)
+                """,
+                pPrincipal,
+                pPassword,
+                pScope,
+                pReadOnly)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        if (rows.Count == 0)
+            throw new InvalidOperationException($"ambit.create_principal_login returned no row for '{principalId}'.");
+
+        var row = rows[0];
+        return new AmbitPrincipalLogin(row.PgRole, row.Password, row.PrincipalId, row.ScopeResourceId);
+    }
+
+    /// <summary>
+    /// Revokes and drops the dedicated PostgreSQL login role bound to <paramref name="principalId"/> via
+    /// <c>ambit.revoke_principal_login</c>.
+    /// </summary>
+    public static async Task<int> RevokePrincipalLoginAsync(
+        this DbContext dbContext,
+        string principalId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        ArgumentException.ThrowIfNullOrWhiteSpace(principalId);
+
+        var pPrincipal = new NpgsqlParameter("p_principal", NpgsqlDbType.Text) { Value = principalId };
+        var rows = await dbContext.Database
+            .SqlQueryRaw<int>(
+                "SELECT ambit.revoke_principal_login(p_principal_id => @p_principal) AS \"Value\"",
+                pPrincipal)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        return rows.Count > 0 ? rows[0] : 0;
+    }
+
+    /// <summary>
+    /// Returns the grants visible to the active connection/transaction principal via <c>ambit.my_grants()</c>.
+    /// </summary>
+    public static async Task<IReadOnlyList<AmbitGrantRecord>> MyGrantsAsync(
+        this DbContext dbContext,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+
+        var rows = await dbContext.Database
+            .SqlQueryRaw<MyGrantRow>(
+                """
+                SELECT id AS "Id",
+                       subject_id AS "SubjectId",
+                       role_id AS "RoleId",
+                       resource_id AS "ResourceId",
+                       valid_from AS "ValidFrom",
+                       valid_until AS "ValidUntil"
+                FROM ambit.my_grants()
+                """)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        return rows
+            .Select(r => new AmbitGrantRecord(r.Id, r.SubjectId, r.RoleId, r.ResourceId, r.ValidFrom, r.ValidUntil))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Returns the active effective group memberships of the current connection/transaction principal via
+    /// <c>ambit.my_groups()</c>.
+    /// </summary>
+    public static async Task<IReadOnlyList<string>> MyGroupsAsync(
+        this DbContext dbContext,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+
+        return await dbContext.Database
+            .SqlQueryRaw<string>("SELECT group_id AS \"Value\" FROM ambit.my_groups()")
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
     }
 }

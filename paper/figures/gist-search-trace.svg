@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="368" viewBox="0 0 1000 368" font-family="Helvetica, Arial, sans-serif">
 <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#374151"/></marker><marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#1d4ed8"/></marker><marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#b91c1c"/></marker><marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#15803d"/></marker></defs>
 <rect width="1000" height="368" fill="#ffffff"/>
-<text x="18.0" y="24.0" font-size="14.5" fill="#111827" text-anchor="start" font-weight="bold" font-style="normal">Best-first search for Lee: first 2 products Lee may view (region R1), sorted by price ascending</text>
+<text x="18.0" y="24.0" font-size="14.5" fill="#111827" text-anchor="start" font-weight="bold" font-style="normal">Transparent CustomScan best-first traversal for Lee: ORDER BY price ASC, id ASC LIMIT 2</text>
 <rect x="18.0" y="40.0" width="290.0" height="74.0" rx="6" fill="#dbeafe" stroke="#1d4ed8" stroke-width="1.5"/>
-<text x="30.0" y="60.0" font-size="13" fill="#1d4ed8" text-anchor="start" font-weight="bold" font-style="normal">Query summary (computed once)</text>
+<text x="30.0" y="60.0" font-size="13" fill="#1d4ed8" text-anchor="start" font-weight="bold" font-style="normal">Per-scan auth state (resolved once in C)</text>
 <text x="30.0" y="78.0" font-size="12" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">Allowed intervals: [30, 400]  (R1 active)</text>
 <text x="30.0" y="95.0" font-size="12" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">Bloom probe: { tin(R1) = 30 }   Order: ASC</text>
 <rect x="355.0" y="38.0" width="625.0" height="76.0" rx="6" fill="#f3f4f6" stroke="#374151" stroke-width="1.5"/>
-<text x="367.0" y="57.0" font-size="12.3" fill="#111827" text-anchor="start" font-weight="bold" font-style="normal">GiST Root Page (three price-ordered child summaries, placed in min-heap by lowest price)</text>
+<text x="367.0" y="57.0" font-size="12.3" fill="#111827" text-anchor="start" font-weight="bold" font-style="normal">GiST Root Page (three 64-byte composite sort summaries, queued by lowest sort key)</text>
 <rect x="367.0" y="66.0" width="192.0" height="40.0" rx="4" fill="#fee2e2" stroke="#b91c1c" stroke-width="1.4"/>
 <text x="375.0" y="82.0" font-size="12" fill="#111827" text-anchor="start" font-weight="bold" font-style="normal">Child N1: prices [1, 2]</text>
 <text x="375.0" y="98.0" font-size="11.5" fill="#b91c1c" text-anchor="start" font-weight="bold" font-style="normal">SKIPPED</text>
@@ -24,7 +24,7 @@
 <text x="34.0" y="164.5" font-size="12" fill="#b91c1c" text-anchor="start" font-weight="bold" font-style="normal">Summary N1 (lowest price = 1)</text>
 <text x="34.0" y="191.0" font-size="12" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">prices: [1, 2]   tin range: [450, 520]</text>
 <text x="34.0" y="209.0" font-size="11.5" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">Ancestor Bloom: {S3, R2, C1, D1, root}</text>
-<text x="34.0" y="232.0" font-size="11.5" fill="#6b7280" text-anchor="start" font-weight="normal" font-style="normal">Step 1 (popped first: lowest price):</text>
+<text x="34.0" y="232.0" font-size="11.5" fill="#6b7280" text-anchor="start" font-weight="normal" font-style="normal">Step 1 (popped first: lowest sort key):</text>
 <text x="34.0" y="249.0" font-size="11.5" fill="#b91c1c" text-anchor="start" font-weight="bold" font-style="normal">No R1 in range or Bloom -> SKIP SUBTREE</text>
 <line x1="667.0" y1="106.0" x2="502.0" y2="146.0" stroke="#15803d" stroke-width="1.5" marker-end="url(#arrow)"/>
 <rect x="352.0" y="148.0" width="300.0" height="114.0" rx="6" fill="#ffffff" stroke="#15803d" stroke-width="1.6"/>
@@ -32,7 +32,7 @@
 <text x="362.0" y="164.5" font-size="12" fill="#15803d" text-anchor="start" font-weight="bold" font-style="normal">Summary N2 (lowest price = 3)</text>
 <text x="362.0" y="191.0" font-size="12" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">prices: [3, 5]   tin range: [50, 220]</text>
 <text x="362.0" y="209.0" font-size="11.5" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">Ancestor Bloom: {S1, S2, R1, C1, D1, root}</text>
-<text x="362.0" y="232.0" font-size="11.5" fill="#6b7280" text-anchor="start" font-weight="normal" font-style="normal">Step 2 (popped second: next price):</text>
+<text x="362.0" y="232.0" font-size="11.5" fill="#6b7280" text-anchor="start" font-weight="normal" font-style="normal">Step 2 (popped second: next sort key):</text>
 <text x="362.0" y="249.0" font-size="11.5" fill="#15803d" text-anchor="start" font-weight="bold" font-style="normal">Matches R1 -> READ LEAF PAGE</text>
 <line x1="871.0" y1="106.0" x2="830.0" y2="146.0" stroke="#6b7280" stroke-width="1.5" marker-end="url(#arrow)" stroke-dasharray="4 3"/>
 <rect x="680.0" y="148.0" width="300.0" height="114.0" rx="6" fill="#ffffff" stroke="#6b7280" stroke-width="1.6"/>
@@ -41,7 +41,7 @@
 <text x="690.0" y="191.0" font-size="12" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">prices: [7, 9]   tin range: [120, 300]</text>
 <text x="690.0" y="209.0" font-size="11.5" fill="#111827" text-anchor="start" font-weight="normal" font-style="normal">Ancestor Bloom: {S1, S2, R1, C1, D1, root}</text>
 <text x="690.0" y="232.0" font-size="11.5" fill="#6b7280" text-anchor="start" font-weight="normal" font-style="normal">Step 3 (still waiting in priority queue):</text>
-<text x="690.0" y="249.0" font-size="11.5" fill="#6b7280" text-anchor="start" font-weight="bold" font-style="normal">Page already has 2 rows -> STOP</text>
+<text x="690.0" y="249.0" font-size="11.5" fill="#6b7280" text-anchor="start" font-weight="bold" font-style="normal">LIMIT 2 satisfied -> STOP</text>
 <rect x="24.0" y="290.0" width="300.0" height="44.0" rx="5" fill="#f9fafb" stroke="#b91c1c" stroke-width="1.1" stroke-dasharray="5 3"/>
 <text x="174.0" y="310.0" font-size="12" fill="#6b7280" text-anchor="middle" font-weight="normal" font-style="normal">Leaf page: p5 (price 1), p6 (price 2)</text>
 <text x="174.0" y="326.0" font-size="11.5" fill="#b91c1c" text-anchor="middle" font-weight="bold" font-style="normal">Never read (skipped at parent)</text>

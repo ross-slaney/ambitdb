@@ -1,6 +1,7 @@
--- AmbitDB Multi-Org To-Do Schema (pg_ambit 0.4.0 / extension 1.1)
+-- AmbitDB Multi-Org To-Do Schema (AmbitDB v0.6.0 / pg_ambit 1.3 — Track 2B Stock PostgREST + OIDC)
 -- Runs verbatim on Hosted AmbitDB Cloud AND self-hosted AmbitDB + stock PostgREST.
--- Zero backend code, zero shadow tenants/orgs tables, zero tenant_id/org_id columns.
+-- Zero backend code, zero shadow tenants/orgs tables, zero tenant_id/org_id columns,
+-- and zero manual create_sort_index calls (normal B-tree indexes auto-mirror into AmbitSubtreeIndexScan).
 
 CREATE EXTENSION IF NOT EXISTS pg_ambit;
 
@@ -62,10 +63,15 @@ CREATE TABLE IF NOT EXISTS public.org_directory (
     UNIQUE (resource_id, email)
 );
 
+-- Standard PostgreSQL B-tree indexes — automatically mirrored into single-copy
+-- Subtree-Aware Sort+Bloom (ambit_ckey_ops) GiST indexes by ambit.protect_table(...)
+-- so sorted ORDER BY ... LIMIT P queries execute via Custom Scan (AmbitSubtreeIndexScan) in ~1 ms.
+CREATE INDEX IF NOT EXISTS lists_created_idx     ON public.lists (created_at, id);
 CREATE INDEX IF NOT EXISTS items_list_idx        ON public.items (list_id, id);
+CREATE INDEX IF NOT EXISTS items_created_idx     ON public.items (created_at, id);
 CREATE INDEX IF NOT EXISTS org_directory_res_idx ON public.org_directory (resource_id, display_name);
 
--- 4. Table & Column Policies (FORCE RLS + write triggers + automatic delegate/sequence grants)
+-- 4. Table & Column Policies (FORCE RLS + write triggers + automatic B-tree index mirroring & delegate grants)
 SELECT ambit.protect_table(
     p_table             => 'public.org_directory'::regclass,
     p_resource_type     => 'org',

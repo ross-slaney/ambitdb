@@ -27,6 +27,39 @@ public static partial class AmbitMigrationBuilderExtensions
         return migrationBuilder.Sql("CREATE EXTENSION IF NOT EXISTS pg_ambit;");
     }
 
+    /// <summary>
+    /// Registers <paramref name="tableName"/> as a Track 1 AmbitDB resource table via <c>ambit.index_table</c>
+    /// (auto-mirroring normal B-tree sort indexes into Subtree-Aware Sort+Bloom indexes without enabling RLS).
+    /// </summary>
+    public static OperationBuilder<SqlOperation> AmbitIndexTable(
+        this MigrationBuilder migrationBuilder,
+        string tableName,
+        string resourceColumn = "resource_id",
+        string? resourceType = null,
+        bool ownsResource = false,
+        string? parentColumn = null,
+        string? parentTable = null,
+        string? creatorRoleKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(migrationBuilder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(resourceColumn);
+
+        var sql = $"""
+            SELECT ambit.index_table(
+                p_table           => {QuoteLiteral(tableName)}::regclass,
+                p_resource_column => {QuoteLiteral(resourceColumn)},
+                p_resource_type   => {QuoteNullableLiteral(resourceType)},
+                p_owns_resource   => {(ownsResource ? "true" : "false")},
+                p_parent_column   => {QuoteNullableLiteral(parentColumn)},
+                p_parent_table    => {(parentTable is null ? "NULL" : $"{QuoteLiteral(parentTable)}::regclass")},
+                p_creator_role    => {QuoteNullableLiteral(creatorRoleKey)}
+            );
+            """;
+
+        return migrationBuilder.Sql(sql);
+    }
+
     public static OperationBuilder<SqlOperation> AmbitProtectTable(
         this MigrationBuilder migrationBuilder,
         string tableName,

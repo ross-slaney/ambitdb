@@ -1,130 +1,79 @@
-# AmbitDB FastAPI and React Example
+# AmbitDB FastAPI + React Example (`v0.6.0` / Track 1 Stateless Backend Mode)
 
-This example shows how to run a Python FastAPI backend and a React frontend against AmbitDB using plain `psycopg` (psycopg3) and PostgreSQL. There is no custom Python SDK or external package registry required.
+This example shows a **Python FastAPI** backend and **React** frontend running against AmbitDB (`pg_ambit 1.3`) in **Track 1 — Stateless Backend Mode** using plain `psycopg` (psycopg3) and `psycopg_pool`.
 
 ## What this example demonstrates
 
-1. **Standard PostgreSQL roles work as expected.** The FastAPI server connects through a pooled delegate role named `app_api`. Operators can also connect directly with `psql` using `support_ro` or `auditor_direct`, which bind to fixed principals inside PostgreSQL and enforce the same policies without going through FastAPI.
-2. **One connection pool safely serves every user.** The helper in `backend/ambit.py` wraps a single `psycopg_pool.ConnectionPool`. Each request opens a transaction (`BEGIN READ ONLY` or `BEGIN`), calls `SELECT ambit.set_principal(%s)`, runs plain SQL, and commits or rolls back before returning the connection to the pool.
-3. **Route handlers contain plain SQL without tenant filters.** Every handler in `backend/main.py` queries `app.projects` or `app.tasks` directly with no `WHERE org_id = ...` clauses and no application-level role checks.
-4. **Row and column permissions live in the database.** The `task.complete` permission lets team members update `status` and `completed_at`, while renaming `title` requires `project.write`. When PostgreSQL rejects an unauthorized update with SQLSTATE `42501`, FastAPI returns HTTP `403`.
-5. **Four demo personas make every boundary visible immediately.** You can switch personas in the React UI and inspect the exact SQL executed for each request in the SQL drawer.
-
-## How routes map to database policies
-
-FastAPI connects to PostgreSQL as one pooled `delegate` role (`app_api`). Every request runs inside a transaction that calls `SELECT ambit.set_principal($1)` and executes plain SQL against `app.projects` and `app.tasks` with no tenant filters or role checks in Python.
-
-| FastAPI route | SQL verb & columns | Database policy (`backend/schema.sql`) |
-| --- | --- | --- |
-| `GET /api/projects` | `SELECT` on `app.projects` | `select_permission => 'project.read'` |
-| `GET /api/tasks`, `GET /api/projects/{id}/tasks` | `SELECT` on `app.tasks` | `select_permission => 'task.read'` |
-| `POST /api/projects/{id}/tasks` | `INSERT` on `app.tasks` | `insert_permission => 'task.create'` |
-| `PATCH /api/tasks/{id}/complete` | `UPDATE status, completed_at` | Column policy `'task.complete'` |
-| `PATCH /api/tasks/{id}` | `UPDATE title` | Column policy `'project.write'` |
-
-The policy declarations in `backend/schema.sql` enforce those rules directly inside PostgreSQL:
-
-```sql
-SELECT ambit.protect_table(
-    p_table                     => 'app.tasks'::regclass,
-    p_resource_type             => 'task',
-    p_select_permission         => 'task.read',
-    p_insert_permission         => 'task.create',
-    p_delete_permission         => 'task.delete',
-    p_update_default_permission => NULL,
-    p_resource_column           => 'resource_id',
-    p_owns_resource             => true,
-    p_parent_column             => 'project_id',
-    p_parent_table              => 'app.projects'::regclass
-);
-
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'id',           'immutable');
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'resource_id',  'immutable');
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'created_at',   'immutable');
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'project_id',   'permission', 'project.write');
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'title',        'permission', 'project.write');
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'status',       'permission', 'task.complete');
-SELECT ambit.set_column_policy('app.tasks'::regclass, 'completed_at', 'permission', 'task.complete');
-```
-
-Set `AMBIT_DEBUG_SQL=1` (enabled in local `docker-compose.yml`, off by default in production) to emit `X-Ambit-Principal`, `X-Ambit-Tx`, and `X-Ambit-SQL` response headers for the React UI drawer.
+1. **One standard `DATABASE_URL` pool, zero RLS ceremony:** FastAPI connects with one normal `psycopg_pool.ConnectionPool` (`postgresql://postgres@db:5432/ambit_demo`). There are **zero** PostgreSQL Row-Level Security (`RLS`) policies on `app.organizations`, `app.projects`, or `app.tasks`, **zero** separate delegate logins, and **zero** per-transaction `ambit.set_principal()` calls — making connection-pool principal bleed structurally impossible.
+2. **Normal `CREATE INDEX` + `ambit.index_table(...)`:** `backend/schema.sql` declares ordinary B-tree indexes (`CREATE INDEX ON app.tasks (created_at, id)`, `(status, created_at, id)`, etc.) and calls `ambit.index_table(...)`. `pg_ambit 1.3` automatically mirrors those B-tree indexes into single-copy **Subtree-Aware Sort+Bloom GiST indexes**.
+3. **~1 ms sorted queries via `ambit.visible(...)` & `AmbitSubtreeIndexScan`:**
+   ```python
+   rows = conn.execute(
+       """
+       SELECT id, project_id, resource_id, title, status, completed_at, created_at
+       FROM app.tasks
+       WHERE status = %(status)s
+         AND ambit.visible(resource_id, %(principal_id)s, 'task.read')
+       ORDER BY created_at DESC, id DESC
+       LIMIT %(limit)s
+       """,
+       {"status": "open", "principal_id": principal, "limit": 20},
+   ).fetchall()
+   ```
+   `pg_ambit`'s C planner hook automatically intercepts `WHERE ambit.visible(...) ORDER BY ... LIMIT ...` and executes **`Custom Scan (AmbitSubtreeIndexScan)`** (verified via `EXPLAIN` in `backend/tests/test_api.py`).
+4. **Automatic C-level group expansion & zero-webhook grant management:**
+   - `ambit.allows(conn, principal_id, permission, resource_id)` and `ambit.visible(...)` expand `principal_id` and all active groups (`ambit.group_members`) in C once per statement (~50 µs).
+   - `ambit.add_group_member(...)` and `ambit.grant_role(...)` automatically register missing principal/group IDs in `ambit.principals`, so external IdPs (Clerk, Auth0, Entra ID, Okta, SqlOS) work without user-sync webhooks.
 
 ## Demo personas
 
-The frontend sends an `X-Demo-User` header as a local stand-in for authentication. In a real application, replace `get_demo_principal` in `backend/main.py` with OIDC or JWT verification that returns the verified subject identifier.
+The React UI sends an `X-Demo-User` header as a local stand-in for authentication. In production, replace `get_demo_principal` in `backend/main.py` with JWT/OIDC verification returning the verified `sub` claim.
 
-| Persona | Principal ID | Scope and expected behavior |
-| --- | --- | --- |
-| Alex | `user:alex` | Org Admin for Acme Corp. Sees Launch and Billing projects, sees all Acme tasks, and can create, complete, and rename tasks. |
-| Maya | `user:maya` | Team Member on Acme Launch. Sees only the Launch project, can complete Launch tasks (`200`), and gets HTTP `403` (SQLSTATE `42501`) when trying to rename a task. |
-| Sam | `user:sam` | External Guest shared on one task (`Finalize launch blog post`). Sees zero projects and only that single task. |
-| Jordan | `user:jordan` | Org Admin for Globex. Sees only Globex data and zero Acme rows. |
+| Persona | Principal ID | Grant / Group Membership | Expected behavior |
+| --- | --- | --- | --- |
+| **Alex** | `user:alex` | Direct `org_admin` on `org:acme` | Sees Launch and Billing projects, sees all Acme tasks, can create, complete, rename, and manage grants/groups. |
+| **Maya** | `user:maya` | Member of `grp:acme-launch-squad` (`project_member` on `project:acme-launch`) | Zero direct grants; inherits Launch access via group membership in C. Can complete Launch tasks (`200`), gets `403` when renaming or creating tasks. |
+| **Sam** | `user:sam` | Direct `task_guest` on 1 task | Sees zero projects and only that single shared task (`Finalize launch blog post`). |
+| **Jordan** | `user:jordan` | Direct `org_admin` on `org:globex` | Sees only Globex rows, zero Acme rows, and gets `404` on cross-org task IDs. |
 
 ## Quickstart with Docker Compose
 
-Start AmbitDB, the FastAPI backend, and the Vite React frontend with one command.
+Start AmbitDB `0.6.0`, the FastAPI backend, and the Vite React frontend with one command:
 
 ```bash
 docker compose up --build
 ```
 
-If you built a local `ambitdb:dev` image from this repository, pass it with `AMBITDB_IMAGE`.
+To test against a local AmbitDB image tag, set `AMBIT_IMAGE`:
 
 ```bash
-AMBITDB_IMAGE=ambitdb:dev docker compose up --build
+AMBIT_IMAGE=ambitdb:v060 docker compose up --build
 ```
 
-Open [http://localhost:5173](http://localhost:5173) in your browser. The API listens on [http://localhost:8000](http://localhost:8000) with a health check at `/health`.
+Open [http://localhost:5173](http://localhost:5173) in your browser. The API listens on [http://localhost:8000](http://localhost:8000) (`/health`).
 
-Local Docker Compose configures PostgreSQL with `POSTGRES_HOST_AUTH_METHOD=trust` so the example avoids committing passwords. Production deployments should use SCRAM-SHA-256 authentication, TLS, and a secret manager.
+## Running the `pytest` suite & frontend build
 
-## Try direct `psql` access
-
-While the database container is running, connect directly as `support_ro` or `auditor_direct` without touching FastAPI.
+With AmbitDB `0.6.0` listening on `localhost:5432` (or override `ADMIN_SERVER_URL`):
 
 ```bash
-docker compose exec db psql -U support_ro -d ambit_demo -c "SELECT id, title, status FROM app.tasks;"
-docker compose exec db psql -U auditor_direct -d ambit_demo -c "UPDATE app.tasks SET title = 'Blocked';"
-```
-
-PostgreSQL returns only Acme rows to both roles and rejects the `UPDATE` with SQLSTATE `42501`.
-
-## Local development without Docker for app services
-
-Install backend dependencies into a virtual environment and start FastAPI against a running AmbitDB instance.
-
-```bash
-cd backend
-python3 -m venv .venv
-source .venv/bin/activate
+cd examples/fastapi-react/backend
 pip install -r requirements.txt
-psql -U postgres -h localhost -d ambit_demo -f schema.sql
-uvicorn main:app --reload --port 8000
+ADMIN_SERVER_URL="postgresql://postgres@localhost:5432/postgres" pytest -v
 ```
 
-In a second terminal, install frontend dependencies and start Vite.
+Build the React frontend:
 
 ```bash
-cd frontend
-npm install
-npm run dev
+cd examples/fastapi-react/frontend
+npm ci
+npm run build
 ```
-
-## Running the pytest suite
-
-With AmbitDB running on `localhost:5432`, run the integration tests from `backend/`.
-
-```bash
-cd backend
-pytest -v
-```
-
-The test suite creates a clean `ambit_fastapi_test` database, applies `schema.sql`, verifies Alex, Maya, Sam, and Jordan through the HTTP API, runs 40 concurrent pooled requests across all four principals (including rejected writes that roll back), and verifies direct `psql` connections for `support_ro` and `auditor_direct`.
 
 ## File layout
 
-- `backend/ambit.py` holds the ~60-line `AmbitPool` helper wrapping `psycopg_pool.ConnectionPool`.
-- `backend/schema.sql` defines `app.organizations`, `app.projects`, `app.tasks`, AmbitDB row and column policies, database roles, and seed data.
-- `backend/main.py` defines the FastAPI routes and maps PostgreSQL `42501` errors to HTTP `403`.
-- `backend/tests/test_api.py` runs end-to-end policy and connection-pool isolation tests.
-- `frontend/src/App.tsx` renders the persona switcher, project and task board, inline complete and rename actions, and the executed SQL drawer.
+- `backend/ambit.py` — ~130-line stateless Track 1 helper wrapping `psycopg_pool.ConnectionPool` (`allows`, `allows_batch`, `grant_role`, `revoke_role`, `add_group_member`, `index_table`).
+- `backend/schema.sql` — `org -> project -> task` resource hierarchy, normal B-tree indexes, `ambit.index_table(...)`, group memberships, and seed grants.
+- `backend/main.py` — Stateless FastAPI routes using `ambit.visible(...)` and `ambit.allows(...)`.
+- `backend/tests/test_api.py` — End-to-end integration tests verifying tenant isolation, group inheritance, dynamic grant/revoke, 40-thread pool concurrency, and `EXPLAIN` `AmbitSubtreeIndexScan` plans.
+- `frontend/src/App.tsx` — Persona switcher, project/task board, and live Track 1 SQL drawer.

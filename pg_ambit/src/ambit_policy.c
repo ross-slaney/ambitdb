@@ -16,6 +16,8 @@ PG_FUNCTION_INFO_V1(ambit_enforce_insert);
 PG_FUNCTION_INFO_V1(ambit_enforce_update);
 PG_FUNCTION_INFO_V1(ambit_enforce_delete);
 PG_FUNCTION_INFO_V1(ambit_enforce_delete_after);
+PG_FUNCTION_INFO_V1(ambit_maint_indexed_table);
+PG_FUNCTION_INFO_V1(ambit_maint_indexed_delete_after);
 PG_FUNCTION_INFO_V1(ambit_run);
 PG_FUNCTION_INFO_V1(ambit_action_grant);
 PG_FUNCTION_INFO_V1(ambit_action_revoke);
@@ -661,6 +663,24 @@ ambit_resolve_parent_resource(Oid parent_table, Datum parent_val, Oid parent_val
                 strlcpy(parent_res_col, s, sizeof(parent_res_col));
                 pfree(s);
             }
+            else
+            {
+                Oid sys_nsp = get_namespace_oid("ambit_sys", true);
+                if (OidIsValid(sys_nsp) && OidIsValid(get_relname_relid("indexed_tables", sys_nsp)))
+                {
+                    ret = SPI_execute_with_args(
+                        "SELECT resource_column FROM ambit_sys.indexed_tables WHERE table_regclass = $1",
+                        1, (Oid[1]){REGCLASSOID}, (Datum[1]){ObjectIdGetDatum(parent_table)}, (char[1]){' '},
+                        true, 1);
+                    if (ret == SPI_OK_SELECT && SPI_processed == 1)
+                    {
+                        bool  isnull;
+                        char *s = TextDatumGetCString(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+                        strlcpy(parent_res_col, s, sizeof(parent_res_col));
+                        pfree(s);
+                    }
+                }
+            }
 
             ret = SPI_execute_with_args(
                 "SELECT a.attname::text "
@@ -952,6 +972,25 @@ ambit_grant_creator_role(const char *principal, const char *role_key, const char
 /* ============================================================================
  * BEFORE INSERT Trigger
  * ============================================================================ */
+static HeapTuple
+ambit_stamp_tin_column(TupleDesc tupdesc, HeapTuple tuple, uint64 tin)
+{
+    int               tin_attnum = SPI_fnumber(tupdesc, "_ambit_tin");
+    Form_pg_attribute att;
+    Datum             val;
+    bool              isnull = false;
+
+    if (tin_attnum <= 0)
+        return tuple;
+
+    att = TupleDescAttr(tupdesc, tin_attnum - 1);
+    if (att->attisdropped || att->atttypid != INT8OID)
+        return tuple;
+
+    val = Int64GetDatum((int64) tin);
+    return heap_modify_tuple_by_cols(tuple, tupdesc, 1, &tin_attnum, &val, &isnull);
+}
+
 Datum
 ambit_enforce_insert(PG_FUNCTION_ARGS)
 {
@@ -977,6 +1016,16 @@ ambit_enforce_insert(PG_FUNCTION_ARGS)
 
     ambit_resolve_principal(principal, sizeof(principal), &is_admin,
                             scope, sizeof(scope), &has_scope, true);
+
+    if (!is_admin)
+    {
+        AmbitRoleInfo rinfo;
+        ambit_lookup_current_role(&rinfo);
+        if (rinfo.read_only)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                     errmsg("ambit: read-only principal login cannot INSERT")));
+    }
 
     ambit_load_table_policy(rel->rd_id, &pol);
     if (!pol.found)
@@ -1176,12 +1225,31 @@ ambit_enforce_insert(PG_FUNCTION_ARGS)
         new_res_id = ambit_generate_resource_id(pol.resource_type);
         ambit_create_resource_c(new_res_id, parent_res_id, pol.resource_type, "");
 
-        if (!is_admin && pol.has_creator_role && pol.creator_role_key[0] != '\0')
-            ambit_grant_creator_role(principal, pol.creator_role_key, new_res_id);
+        {
+            uint64 new_tin = 0;
+            bool   has_tin = ambit_get_last_created_tin(new_res_id, &new_tin) ||
+                             ambit_lookup_resource_tin(new_res_id, &new_tin);
+            int    tin_attnum = SPI_fnumber(tupdesc, "_ambit_tin");
 
-        mod_vals[0] = CStringGetTextDatum(new_res_id);
-        newtuple = heap_modify_tuple_by_cols(newtuple, tupdesc, 1, &res_attnum,
-                                             mod_vals, (bool[1]){false});
+            if (!is_admin && pol.has_creator_role && pol.creator_role_key[0] != '\0')
+                ambit_grant_creator_role(principal, pol.creator_role_key, new_res_id);
+
+            if (has_tin && tin_attnum > 0 &&
+                !TupleDescAttr(tupdesc, tin_attnum - 1)->attisdropped &&
+                TupleDescAttr(tupdesc, tin_attnum - 1)->atttypid == INT8OID)
+            {
+                int   cols[2] = {res_attnum, tin_attnum};
+                Datum vals[2] = {CStringGetTextDatum(new_res_id), Int64GetDatum((int64) new_tin)};
+                bool  nulls[2] = {false, false};
+                newtuple = heap_modify_tuple_by_cols(newtuple, tupdesc, 2, cols, vals, nulls);
+            }
+            else
+            {
+                mod_vals[0] = CStringGetTextDatum(new_res_id);
+                newtuple = heap_modify_tuple_by_cols(newtuple, tupdesc, 1, &res_attnum,
+                                                     mod_vals, (bool[1]){false});
+            }
+        }
         if (parent_res_id) pfree(parent_res_id);
         pfree(new_res_id);
         return PointerGetDatum(newtuple);
@@ -1191,6 +1259,8 @@ ambit_enforce_insert(PG_FUNCTION_ARGS)
         char         *res_id = TextDatumGetCString(res_datum);
         char         *actual_type = NULL;
         char         *parent_id = NULL;
+        uint64        existing_tin = 0;
+        bool          has_existing_tin = false;
         bool          exists = false;
         AmbitSysCtx   sys_ctx;
         MemoryContext caller_cxt = CurrentMemoryContext;
@@ -1203,7 +1273,7 @@ ambit_enforce_insert(PG_FUNCTION_ARGS)
                 elog(ERROR, "ambit: SPI_connect failed in enforce_insert");
 
             ret = SPI_execute_with_args(
-                "SELECT resource_type, parent_id FROM ambit.resources WHERE id = $1",
+                "SELECT resource_type, parent_id, tin FROM ambit.resources WHERE id = $1",
                 1, (Oid[1]){TEXTOID}, (Datum[1]){CStringGetTextDatum(res_id)}, (char[1]){' '},
                 false, 1);
             if (ret == SPI_OK_SELECT && SPI_processed == 1)
@@ -1225,6 +1295,12 @@ ambit_enforce_insert(PG_FUNCTION_ARGS)
                     parent_id = MemoryContextStrdup(caller_cxt, s);
                     pfree(s);
                 }
+                d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 3, &isnull);
+                if (!isnull)
+                {
+                    existing_tin = (uint64) DatumGetInt64(d);
+                    has_existing_tin = true;
+                }
             }
             SPI_finish();
         }
@@ -1236,7 +1312,8 @@ ambit_enforce_insert(PG_FUNCTION_ARGS)
 
         if (!exists)
         {
-            char *parent_res_id;
+            char  *parent_res_id;
+            uint64 new_tin = 0;
 
             if (!pol.owns_resource)
                 ereport(ERROR,
@@ -1263,8 +1340,16 @@ ambit_enforce_insert(PG_FUNCTION_ARGS)
 
             ambit_create_resource_c(res_id, parent_res_id, pol.resource_type, "");
 
-            if (!is_admin && pol.has_creator_role && pol.creator_role_key[0] != '\0')
-                ambit_grant_creator_role(principal, pol.creator_role_key, res_id);
+            {
+                bool has_tin = ambit_get_last_created_tin(res_id, &new_tin) ||
+                               ambit_lookup_resource_tin(res_id, &new_tin);
+
+                if (!is_admin && pol.has_creator_role && pol.creator_role_key[0] != '\0')
+                    ambit_grant_creator_role(principal, pol.creator_role_key, res_id);
+
+                if (has_tin)
+                    newtuple = ambit_stamp_tin_column(tupdesc, newtuple, new_tin);
+            }
 
             if (parent_res_id) pfree(parent_res_id);
             pfree(res_id);
@@ -1327,6 +1412,9 @@ ambit_enforce_insert(PG_FUNCTION_ARGS)
                                 principal, pol.insert_permission, check_res)));
             }
         }
+
+        if (has_existing_tin)
+            newtuple = ambit_stamp_tin_column(tupdesc, newtuple, existing_tin);
 
         if (actual_type) pfree(actual_type);
         if (parent_id) pfree(parent_id);
@@ -1414,6 +1502,16 @@ ambit_enforce_update(PG_FUNCTION_ARGS)
 
     ambit_resolve_principal(principal, sizeof(principal), &is_admin,
                             scope, sizeof(scope), &has_scope, true);
+
+    if (!is_admin)
+    {
+        AmbitRoleInfo rinfo;
+        ambit_lookup_current_role(&rinfo);
+        if (rinfo.read_only)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                     errmsg("ambit: read-only principal login cannot UPDATE")));
+    }
 
     ambit_load_table_policy(rel->rd_id, &pol);
     if (!pol.found)
@@ -1505,12 +1603,14 @@ ambit_enforce_update(PG_FUNCTION_ARGS)
             if (!in_set && !val_changed)
                 continue;
 
-            /* Block direct non-admin updates to internal GiST sort key columns */
-            if (strncmp(col_name, "_ambit_k_", 9) == 0)
+            /* Block direct non-admin updates to internal GiST sort key & tin columns */
+            if (strncmp(col_name, "_ambit_k_", 9) == 0 ||
+                strncmp(col_name, "_ambit_ck_", 10) == 0 ||
+                strcmp(col_name, "_ambit_tin") == 0)
             {
                 ereport(ERROR,
                         (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-                         errmsg("ambit: internal sort key column \"%s\" on \"%s\" cannot be modified directly",
+                         errmsg("ambit: internal authorization column \"%s\" on \"%s\" cannot be modified directly",
                                 col_name, RelationGetRelationName(rel))));
             }
 
@@ -1726,34 +1826,81 @@ ambit_enforce_update(PG_FUNCTION_ARGS)
                 }
 
                 /* Update ambit.resources.parent_id (fires resource move trigger!) */
-                ambit_sys_enter(&sys_ctx);
-                PG_TRY();
                 {
-                    int ret;
-                    if (SPI_connect() != SPI_OK_CONNECT)
-                        elog(ERROR, "ambit: SPI_connect failed in reparent");
+                    uint64 moved_tin = 0;
+                    bool   has_moved_tin = false;
 
-                    ret = SPI_execute_with_args(
-                        "UPDATE ambit.resources SET parent_id = $1 WHERE id = $2",
-                        2,
-                        (Oid[2]){TEXTOID, TEXTOID},
-                        (Datum[2]){CStringGetTextDatum(new_parent_res), CStringGetTextDatum(res_id)},
-                        (char[2]){' ', ' '},
-                        false, 0);
-                    if (ret != SPI_OK_UPDATE)
-                        elog(ERROR, "ambit: failed to update parent_id during reparent");
+                    ambit_sys_enter(&sys_ctx);
+                    ambit_set_reparenting_res_id(res_id);
+                    PG_TRY();
+                    {
+                        int ret;
+                        if (SPI_connect() != SPI_OK_CONNECT)
+                            elog(ERROR, "ambit: SPI_connect failed in reparent");
 
-                    SPI_finish();
+                        ret = SPI_execute_with_args(
+                            "UPDATE ambit.resources SET parent_id = $1 WHERE id = $2",
+                            2,
+                            (Oid[2]){TEXTOID, TEXTOID},
+                            (Datum[2]){CStringGetTextDatum(new_parent_res), CStringGetTextDatum(res_id)},
+                            (char[2]){' ', ' '},
+                            false, 0);
+                        if (ret != SPI_OK_UPDATE)
+                            elog(ERROR, "ambit: failed to update parent_id during reparent");
+
+                        /* Read post-trigger tin updated by ambit_resources_maintain_tree */
+                        ret = SPI_execute_with_args(
+                            "SELECT tin FROM ambit.resources WHERE id = $1",
+                            1,
+                            (Oid[1]){TEXTOID},
+                            (Datum[1]){CStringGetTextDatum(res_id)},
+                            (char[1]){' '},
+                            false, 1);
+                        if (ret == SPI_OK_SELECT && SPI_processed == 1)
+                        {
+                            bool  t_isnull;
+                            Datum td = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &t_isnull);
+                            if (!t_isnull)
+                            {
+                                moved_tin = (uint64) DatumGetInt64(td);
+                                has_moved_tin = true;
+                            }
+                        }
+
+                        SPI_finish();
+                    }
+                    PG_FINALLY();
+                    {
+                        ambit_set_reparenting_res_id(NULL);
+                        ambit_sys_exit(&sys_ctx);
+                    }
+                    PG_END_TRY();
+
+                    if (has_moved_tin)
+                        newtuple = ambit_stamp_tin_column(tupdesc, newtuple, moved_tin);
                 }
-                PG_FINALLY();
-                {
-                    ambit_sys_exit(&sys_ctx);
-                }
-                PG_END_TRY();
 
                 if (old_parent_res) pfree(old_parent_res);
                 pfree(new_parent_res);
             }
+        }
+    }
+
+    /* Keep _ambit_tin synced if an admin directly re-pointed resource_column */
+    if (is_admin && !pol.has_owner_column)
+    {
+        bool  new_res_null;
+        Datum new_res_datum = SPI_getbinval(newtuple, tupdesc, res_attnum, &new_res_null);
+        if (!new_res_null)
+        {
+            char *new_res_id = TextDatumGetCString(new_res_datum);
+            if (res_id == NULL || strcmp(new_res_id, res_id) != 0)
+            {
+                uint64 updated_tin = 0;
+                if (ambit_lookup_resource_tin(new_res_id, &updated_tin))
+                    newtuple = ambit_stamp_tin_column(tupdesc, newtuple, updated_tin);
+            }
+            pfree(new_res_id);
         }
     }
 
@@ -1796,6 +1943,15 @@ ambit_enforce_delete(PG_FUNCTION_ARGS)
 
     if (is_admin)
         return PointerGetDatum(oldtuple);
+
+    {
+        AmbitRoleInfo rinfo;
+        ambit_lookup_current_role(&rinfo);
+        if (rinfo.read_only)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                     errmsg("ambit: read-only principal login cannot DELETE")));
+    }
 
     ambit_load_table_policy(rel->rd_id, &pol);
     if (!pol.found)
@@ -2044,6 +2200,300 @@ ambit_enforce_delete_after(PG_FUNCTION_ARGS)
 }
 
 /* ============================================================================
+ * Track 1 Indexed Table Maintenance Triggers (ambit.index_table without RLS)
+ * ============================================================================ */
+typedef struct AmbitIndexedTableMeta
+{
+    bool found;
+    char resource_column[NAMEDATALEN];
+    bool has_resource_type;
+    char resource_type[AMBIT_MAX_PRINCIPAL_LEN];
+    bool owns_resource;
+    bool has_parent_column;
+    char parent_column[NAMEDATALEN];
+    bool has_parent_table;
+    Oid  parent_table;
+    bool has_creator_role;
+    char creator_role[AMBIT_MAX_PRINCIPAL_LEN];
+} AmbitIndexedTableMeta;
+
+static void
+ambit_load_indexed_table_meta(Oid relid, AmbitIndexedTableMeta *meta)
+{
+    AmbitSysCtx sys_ctx;
+
+    memset(meta, 0, sizeof(*meta));
+
+    ambit_sys_enter(&sys_ctx);
+    PG_TRY();
+    {
+        Oid sys_nsp = get_namespace_oid("ambit_sys", true);
+        if (OidIsValid(sys_nsp) && OidIsValid(get_relname_relid("indexed_tables", sys_nsp)))
+        {
+            int ret;
+            if (SPI_connect() != SPI_OK_CONNECT)
+                elog(ERROR, "ambit: SPI_connect failed in load_indexed_table_meta");
+
+            ret = SPI_execute_with_args(
+                "SELECT resource_column, resource_type, owns_resource, "
+                "       parent_column, parent_table, creator_role "
+                "FROM ambit_sys.indexed_tables WHERE table_regclass = $1",
+                1, (Oid[1]){REGCLASSOID}, (Datum[1]){ObjectIdGetDatum(relid)}, (char[1]){' '},
+                true, 1);
+
+            if (ret == SPI_OK_SELECT && SPI_processed == 1)
+            {
+                HeapTuple tup = SPI_tuptable->vals[0];
+                TupleDesc td = SPI_tuptable->tupdesc;
+                bool      isnull;
+                Datum     d;
+                char     *s;
+
+                meta->found = true;
+
+                d = SPI_getbinval(tup, td, 1, &isnull);
+                if (!isnull) { s = TextDatumGetCString(d); strlcpy(meta->resource_column, s, sizeof(meta->resource_column)); pfree(s); }
+
+                d = SPI_getbinval(tup, td, 2, &isnull);
+                if (!isnull) { s = TextDatumGetCString(d); strlcpy(meta->resource_type, s, sizeof(meta->resource_type)); meta->has_resource_type = (meta->resource_type[0] != '\0'); pfree(s); }
+
+                d = SPI_getbinval(tup, td, 3, &isnull);
+                meta->owns_resource = (!isnull && DatumGetBool(d));
+
+                d = SPI_getbinval(tup, td, 4, &isnull);
+                if (!isnull) { s = TextDatumGetCString(d); strlcpy(meta->parent_column, s, sizeof(meta->parent_column)); meta->has_parent_column = (meta->parent_column[0] != '\0'); pfree(s); }
+
+                d = SPI_getbinval(tup, td, 5, &isnull);
+                if (!isnull) { meta->parent_table = DatumGetObjectId(d); meta->has_parent_table = OidIsValid(meta->parent_table); }
+
+                d = SPI_getbinval(tup, td, 6, &isnull);
+                if (!isnull) { s = TextDatumGetCString(d); strlcpy(meta->creator_role, s, sizeof(meta->creator_role)); meta->has_creator_role = (meta->creator_role[0] != '\0'); pfree(s); }
+            }
+            SPI_finish();
+        }
+    }
+    PG_FINALLY();
+    {
+        ambit_sys_exit(&sys_ctx);
+    }
+    PG_END_TRY();
+}
+
+Datum
+ambit_maint_indexed_table(PG_FUNCTION_ARGS)
+{
+    TriggerData          *trigdata = (TriggerData *) fcinfo->context;
+    Relation              rel;
+    TupleDesc             tupdesc;
+    HeapTuple             newtuple;
+    AmbitTablePolicy      tpol;
+    AmbitIndexedTableMeta meta;
+    int                   res_attnum;
+    bool                  res_isnull;
+    Datum                 res_datum;
+
+    if (!CALLED_AS_TRIGGER(fcinfo))
+        elog(ERROR, "ambit_maint_indexed_table: not called by trigger manager");
+
+    if (ambit_is_refreshing_keys())
+        return PointerGetDatum(TRIGGER_FIRED_BY_UPDATE(trigdata->tg_event)
+                                   ? trigdata->tg_newtuple
+                                   : trigdata->tg_trigtuple);
+
+    rel = trigdata->tg_relation;
+    tupdesc = rel->rd_att;
+    newtuple = TRIGGER_FIRED_BY_UPDATE(trigdata->tg_event)
+                   ? trigdata->tg_newtuple
+                   : trigdata->tg_trigtuple;
+
+    /* If table is also protected by ambit.protect_table, ambit_enforce_* already maintains _ambit_tin */
+    ambit_load_table_policy(rel->rd_id, &tpol);
+    if (tpol.found)
+        return PointerGetDatum(newtuple);
+
+    ambit_load_indexed_table_meta(rel->rd_id, &meta);
+    if (!meta.found)
+        return PointerGetDatum(newtuple);
+
+    res_attnum = SPI_fnumber(tupdesc, meta.resource_column);
+    if (res_attnum <= 0)
+        return PointerGetDatum(newtuple);
+
+    if (TRIGGER_FIRED_BY_INSERT(trigdata->tg_event))
+    {
+        res_datum = SPI_getbinval(newtuple, tupdesc, res_attnum, &res_isnull);
+
+        if (res_isnull)
+        {
+            if (meta.owns_resource && meta.has_resource_type)
+            {
+                AmbitTablePolicy synth_pol;
+                char            *parent_res_id;
+                char            *new_res_id;
+                uint64           new_tin = 0;
+                bool             has_tin;
+                int              tin_attnum = SPI_fnumber(tupdesc, "_ambit_tin");
+
+                memset(&synth_pol, 0, sizeof(synth_pol));
+                strlcpy(synth_pol.resource_column, meta.resource_column, sizeof(synth_pol.resource_column));
+                strlcpy(synth_pol.resource_type, meta.resource_type, sizeof(synth_pol.resource_type));
+                synth_pol.owns_resource = true;
+                synth_pol.has_parent_column = meta.has_parent_column;
+                strlcpy(synth_pol.parent_column, meta.parent_column, sizeof(synth_pol.parent_column));
+                synth_pol.has_parent_table = meta.has_parent_table;
+                synth_pol.parent_table = meta.parent_table;
+
+                parent_res_id = ambit_resolve_insert_parent(rel, tupdesc, newtuple, &synth_pol, true);
+                new_res_id = ambit_generate_resource_id(meta.resource_type);
+                ambit_create_resource_c(new_res_id, parent_res_id, meta.resource_type, "");
+
+                has_tin = ambit_get_last_created_tin(new_res_id, &new_tin) ||
+                          ambit_lookup_resource_tin(new_res_id, &new_tin);
+
+                if (has_tin && tin_attnum > 0 &&
+                    !TupleDescAttr(tupdesc, tin_attnum - 1)->attisdropped &&
+                    TupleDescAttr(tupdesc, tin_attnum - 1)->atttypid == INT8OID)
+                {
+                    int   cols[2] = {res_attnum, tin_attnum};
+                    Datum vals[2] = {CStringGetTextDatum(new_res_id), Int64GetDatum((int64) new_tin)};
+                    bool  nulls[2] = {false, false};
+                    newtuple = heap_modify_tuple_by_cols(newtuple, tupdesc, 2, cols, vals, nulls);
+                }
+                else
+                {
+                    Datum mod_val = CStringGetTextDatum(new_res_id);
+                    bool  mod_null = false;
+                    newtuple = heap_modify_tuple_by_cols(newtuple, tupdesc, 1, &res_attnum, &mod_val, &mod_null);
+                }
+
+                if (parent_res_id) pfree(parent_res_id);
+                pfree(new_res_id);
+            }
+        }
+        else
+        {
+            char  *res_id = TextDatumGetCString(res_datum);
+            uint64 res_tin = 0;
+
+            if (!ambit_lookup_resource_tin(res_id, &res_tin) &&
+                meta.owns_resource && meta.has_resource_type && res_id[0] != '\0')
+            {
+                AmbitTablePolicy synth_pol;
+                char            *parent_res_id;
+
+                memset(&synth_pol, 0, sizeof(synth_pol));
+                strlcpy(synth_pol.resource_column, meta.resource_column, sizeof(synth_pol.resource_column));
+                strlcpy(synth_pol.resource_type, meta.resource_type, sizeof(synth_pol.resource_type));
+                synth_pol.owns_resource = true;
+                synth_pol.has_parent_column = meta.has_parent_column;
+                strlcpy(synth_pol.parent_column, meta.parent_column, sizeof(synth_pol.parent_column));
+                synth_pol.has_parent_table = meta.has_parent_table;
+                synth_pol.parent_table = meta.parent_table;
+
+                parent_res_id = ambit_resolve_insert_parent(rel, tupdesc, newtuple, &synth_pol, true);
+                ambit_create_resource_c(res_id, parent_res_id, meta.resource_type, "");
+                if (parent_res_id) pfree(parent_res_id);
+
+                if (ambit_get_last_created_tin(res_id, &res_tin) ||
+                    ambit_lookup_resource_tin(res_id, &res_tin))
+                    newtuple = ambit_stamp_tin_column(tupdesc, newtuple, res_tin);
+            }
+            else if (res_tin > 0)
+            {
+                newtuple = ambit_stamp_tin_column(tupdesc, newtuple, res_tin);
+            }
+            pfree(res_id);
+        }
+    }
+    else if (TRIGGER_FIRED_BY_UPDATE(trigdata->tg_event))
+    {
+        HeapTuple oldtuple = trigdata->tg_trigtuple;
+        bool      old_null, new_null;
+        Datum     old_d = SPI_getbinval(oldtuple, tupdesc, res_attnum, &old_null);
+        Datum     new_d = SPI_getbinval(newtuple, tupdesc, res_attnum, &new_null);
+        bool      res_changed = false;
+
+        if (old_null != new_null)
+            res_changed = true;
+        else if (!old_null)
+        {
+            char *os = TextDatumGetCString(old_d);
+            char *ns = TextDatumGetCString(new_d);
+            res_changed = (strcmp(os, ns) != 0);
+            pfree(os);
+            pfree(ns);
+        }
+
+        if (res_changed)
+        {
+            if (new_null)
+            {
+                int tin_attnum = SPI_fnumber(tupdesc, "_ambit_tin");
+                if (tin_attnum > 0 && !TupleDescAttr(tupdesc, tin_attnum - 1)->attisdropped)
+                {
+                    Datum nv = (Datum) 0;
+                    bool  nn = true;
+                    newtuple = heap_modify_tuple_by_cols(newtuple, tupdesc, 1, &tin_attnum, &nv, &nn);
+                }
+            }
+            else
+            {
+                char  *res_id = TextDatumGetCString(new_d);
+                uint64 res_tin = 0;
+                if (ambit_lookup_resource_tin(res_id, &res_tin))
+                    newtuple = ambit_stamp_tin_column(tupdesc, newtuple, res_tin);
+                pfree(res_id);
+            }
+        }
+    }
+
+    return PointerGetDatum(newtuple);
+}
+
+Datum
+ambit_maint_indexed_delete_after(PG_FUNCTION_ARGS)
+{
+    TriggerData          *trigdata = (TriggerData *) fcinfo->context;
+    Relation              rel;
+    TupleDesc             tupdesc;
+    HeapTuple             oldtuple;
+    AmbitTablePolicy      tpol;
+    AmbitIndexedTableMeta meta;
+    int                   res_attnum;
+    bool                  res_isnull;
+    Datum                 res_datum;
+    char                 *res_id;
+
+    if (!CALLED_AS_TRIGGER(fcinfo))
+        elog(ERROR, "ambit_maint_indexed_delete_after: not called by trigger manager");
+
+    rel = trigdata->tg_relation;
+    tupdesc = rel->rd_att;
+    oldtuple = trigdata->tg_trigtuple;
+
+    ambit_load_table_policy(rel->rd_id, &tpol);
+    if (tpol.found)
+        return PointerGetDatum(oldtuple);
+
+    ambit_load_indexed_table_meta(rel->rd_id, &meta);
+    if (!meta.found || !meta.owns_resource)
+        return PointerGetDatum(oldtuple);
+
+    res_attnum = SPI_fnumber(tupdesc, meta.resource_column);
+    if (res_attnum <= 0)
+        return PointerGetDatum(oldtuple);
+
+    res_datum = SPI_getbinval(oldtuple, tupdesc, res_attnum, &res_isnull);
+    if (res_isnull)
+        return PointerGetDatum(oldtuple);
+
+    res_id = TextDatumGetCString(res_datum);
+    ambit_queue_resource_delete(res_id);
+    pfree(res_id);
+    return PointerGetDatum(oldtuple);
+}
+
+/* ============================================================================
  * Named Action Runner: ambit.run(action_key text, payload jsonb) RETURNS jsonb
  * ============================================================================ */
 Datum
@@ -2081,6 +2531,16 @@ ambit_run(PG_FUNCTION_ARGS)
 
     ambit_resolve_principal(principal, sizeof(principal), &is_admin,
                             scope, sizeof(scope), &has_scope, true);
+
+    if (!is_admin)
+    {
+        AmbitRoleInfo rinfo;
+        ambit_lookup_current_role(&rinfo);
+        if (rinfo.read_only)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                     errmsg("ambit: read-only principal login cannot execute ambit.run()")));
+    }
 
     /* Look up action definition & payload->>'resource_id' via sys */
     ambit_sys_enter(&sys_ctx);
@@ -2541,27 +3001,53 @@ ambit_action_grant(PG_FUNCTION_ARGS)
             }
 
             /* Check direct or transitive active group membership with at least one active, non-expired grant on anc.id */
-            ret = SPI_execute_with_args(
-                "WITH RECURSIVE eff_subjects(id) AS ("
-                "  SELECT p.id FROM ambit.principals p WHERE p.id = $1 AND p.is_active "
-                "  UNION "
-                "  SELECT gm.group_id "
-                "  FROM ambit.group_members gm "
-                "  JOIN eff_subjects es ON es.id = gm.member_id "
-                "  JOIN ambit.principals gp ON gp.id = gm.group_id AND gp.is_active"
-                ") "
-                "SELECT 1 "
-                "FROM ambit.grants g "
-                "JOIN eff_subjects es ON es.id = g.subject_id "
-                "WHERE g.resource_id = $2 "
-                "  AND (g.valid_from IS NULL OR g.valid_from <= pg_catalog.now()) "
-                "  AND (g.valid_until IS NULL OR g.valid_until > pg_catalog.now()) "
-                "LIMIT 1",
-                2,
-                (Oid[2]){TEXTOID, TEXTOID},
-                (Datum[2]){CStringGetTextDatum(target_principal), CStringGetTextDatum(anc_id)},
-                (char[2]){' ', ' '},
-                false, 1);
+            {
+                Oid  ambit_nsp = get_namespace_oid("ambit", true);
+                Oid  princ_relid = OidIsValid(ambit_nsp) ? get_relname_relid("principals", ambit_nsp) : InvalidOid;
+                bool has_expires_col = (OidIsValid(princ_relid) && get_attnum(princ_relid, "expires_at") != InvalidAttrNumber);
+
+                ret = SPI_execute_with_args(
+                    has_expires_col ?
+                    "WITH RECURSIVE eff_subjects(id) AS ("
+                    "  SELECT p.id FROM ambit.principals p "
+                    "  WHERE p.id = $1 AND p.is_active "
+                    "    AND (p.expires_at IS NULL OR p.expires_at > pg_catalog.now()) "
+                    "  UNION "
+                    "  SELECT gm.group_id "
+                    "  FROM ambit.group_members gm "
+                    "  JOIN eff_subjects es ON es.id = gm.member_id "
+                    "  JOIN ambit.principals gp ON gp.id = gm.group_id AND gp.is_active "
+                    "    AND (gp.expires_at IS NULL OR gp.expires_at > pg_catalog.now())"
+                    ") "
+                    "SELECT 1 "
+                    "FROM ambit.grants g "
+                    "JOIN eff_subjects es ON es.id = g.subject_id "
+                    "WHERE g.resource_id = $2 "
+                    "  AND (g.valid_from IS NULL OR g.valid_from <= pg_catalog.now()) "
+                    "  AND (g.valid_until IS NULL OR g.valid_until > pg_catalog.now()) "
+                    "LIMIT 1"
+                    :
+                    "WITH RECURSIVE eff_subjects(id) AS ("
+                    "  SELECT p.id FROM ambit.principals p WHERE p.id = $1 AND p.is_active "
+                    "  UNION "
+                    "  SELECT gm.group_id "
+                    "  FROM ambit.group_members gm "
+                    "  JOIN eff_subjects es ON es.id = gm.member_id "
+                    "  JOIN ambit.principals gp ON gp.id = gm.group_id AND gp.is_active"
+                    ") "
+                    "SELECT 1 "
+                    "FROM ambit.grants g "
+                    "JOIN eff_subjects es ON es.id = g.subject_id "
+                    "WHERE g.resource_id = $2 "
+                    "  AND (g.valid_from IS NULL OR g.valid_from <= pg_catalog.now()) "
+                    "  AND (g.valid_until IS NULL OR g.valid_until > pg_catalog.now()) "
+                    "LIMIT 1",
+                    2,
+                    (Oid[2]){TEXTOID, TEXTOID},
+                    (Datum[2]){CStringGetTextDatum(target_principal), CStringGetTextDatum(anc_id)},
+                    (char[2]){' ', ' '},
+                    false, 1);
+            }
 
             if (ret != SPI_OK_SELECT || SPI_processed != 1)
             {
@@ -3271,7 +3757,8 @@ ambit_action_upsert_principal(PG_FUNCTION_ARGS)
                  errmsg("ambit.action_upsert_principal(): invalid principal_id length")));
 
     if (strcmp(kind, "user") != 0 && strcmp(kind, "group") != 0 &&
-        strcmp(kind, "service_account") != 0 && strcmp(kind, "agent") != 0)
+        strcmp(kind, "service") != 0 && strcmp(kind, "service_account") != 0 &&
+        strcmp(kind, "agent") != 0)
         ereport(ERROR,
                 (errcode(ERRCODE_CHECK_VIOLATION),
                  errmsg("ambit.action_upsert_principal(): invalid principal kind \"%s\"", kind)));

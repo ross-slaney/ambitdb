@@ -1,12 +1,12 @@
 services:
   db:
-    image: ${AMBITDB_IMAGE:-ghcr.io/ross-slaney/ambitdb:0.4.0}
+    image: ${AMBIT_IMAGE:-ghcr.io/ross-slaney/ambitdb:0.6.0}
     environment:
       POSTGRES_DB: ambit_todos
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ambit-local-dev}
       POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
     ports:
-      - "5432:5432"
+      - "${AMBIT_PG_PORT:-5432}:5432"
     volumes:
       - ../schema.sql:/docker-entrypoint-initdb.d/020-schema.sql:ro
       - ./seed.sql:/docker-entrypoint-initdb.d/030-seed.sql:ro
@@ -23,11 +23,11 @@ services:
       context: ./dev-oidc
     environment:
       PORT: "8081"
-      OIDC_ISSUER: http://localhost:8081
+      OIDC_ISSUER: http://localhost:${OIDC_PORT:-8081}
       OIDC_DEFAULT_AUDIENCE: ambitdb:db:local
       JWKS_OUTPUT_PATH: /shared/jwks.json
     ports:
-      - "8081:8081"
+      - "${OIDC_PORT:-8081}:8081"
     volumes:
       - oidc_jwks:/shared
     healthcheck:
@@ -53,7 +53,7 @@ services:
       PGRST_JWT_SECRET: "@/shared/jwks.json"
       PGRST_JWT_AUD: ambitdb:db:local
     ports:
-      - "3000:3000"
+      - "${REST_PORT:-3000}:3000"
     volumes:
       - oidc_jwks:/shared:ro
 
@@ -65,12 +65,12 @@ services:
       - rest
       - oidc
     environment:
-      VITE_REST_URL: http://localhost:3000
-      VITE_OIDC_ISSUER: http://localhost:8081
+      VITE_REST_URL: http://localhost:${REST_PORT:-3000}
+      VITE_OIDC_ISSUER: http://localhost:${OIDC_PORT:-8081}
       VITE_OIDC_CLIENT_ID: todo-local
       VITE_OIDC_AUDIENCE: ambitdb:db:local
     ports:
-      - "5173:5173"
+      - "${WEB_PORT:-5173}:5173"
 
 volumes:
   oidc_jwks:

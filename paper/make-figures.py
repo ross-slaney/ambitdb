@@ -191,7 +191,7 @@ def fig_bounding_box_trap():
     body.append(text(x0 - 8, ya + 21, "low price", size=12.5, fill=GRAY, anchor="end"))
     body.append(text(x0 + w + 8, ya + 21, "high price", size=12.5, fill=GRAY))
 
-    examined = w * 983659 / 1_000_000
+    examined = w * 983577 / 1_000_000
     body.append(rect(x0, ya, examined, 30, fill=SHADE, stroke="none", sw=0))
     body.append(rect(x0 + examined - 3, ya + 3, 9, 24, fill=RED, stroke="none", sw=0))
     body.append(rect(x0, ya, w, 30, fill="none", stroke=LINE, sw=1.2))
@@ -199,7 +199,7 @@ def fig_bounding_box_trap():
         f'<path d="M{x0},{ya + 36} L{x0},{ya + 42} L{x0 + examined:.1f},{ya + 42} L{x0 + examined:.1f},{ya + 36}" '
         f'fill="none" stroke="{INK}" stroke-width="1.2"/>'
     )
-    body.append(text(x0 + examined / 2, ya + 59, "983,659 unauthorized rows checked and discarded (20.5 s)", size=13, anchor="middle"))
+    body.append(text(x0 + examined / 2, ya + 59, "983,577 unauthorized rows checked and discarded (6.80 s)", size=13, anchor="middle"))
 
     yb = 148
     body.append(text(20, yb - 16, "(b)", size=15, weight="bold"))
@@ -241,16 +241,16 @@ def fig_bounding_box_trap():
 def fig_gist_search_trace():
     body = []
 
-    body.append(text(18, 24, "Best-first search for Lee: first 2 products Lee may view (region R1), sorted by price ascending", size=14.5, weight="bold"))
+    body.append(text(18, 24, "Transparent CustomScan best-first traversal for Lee: ORDER BY price ASC, id ASC LIMIT 2", size=14.5, weight="bold"))
 
     body.append(rect(18, 40, 290, 74, fill=BLUE_FILL, stroke=BLUE, sw=1.5, rx=6))
-    body.append(text(30, 60, "Query summary (computed once)", size=13, weight="bold", fill=BLUE))
+    body.append(text(30, 60, "Per-scan auth state (resolved once in C)", size=13, weight="bold", fill=BLUE))
     body.append(text(30, 78, "Allowed intervals: [30, 400]  (R1 active)", size=12, fill=INK))
     body.append(text(30, 95, "Bloom probe: { tin(R1) = 30 }   Order: ASC", size=12, fill=INK))
 
     rx, ry, rw, rh = 355, 38, 625, 76
     body.append(rect(rx, ry, rw, rh, fill="#f3f4f6", stroke=LINE, sw=1.5, rx=6))
-    body.append(text(rx + 12, ry + 19, "GiST Root Page (three price-ordered child summaries, placed in min-heap by lowest price)", size=12.3, weight="bold"))
+    body.append(text(rx + 12, ry + 19, "GiST Root Page (three 64-byte composite sort summaries, queued by lowest sort key)", size=12.3, weight="bold"))
 
     slots = [
         (rx + 12, "Child N1", "prices [1, 2]", "SKIPPED", RED_FILL, RED),
@@ -270,7 +270,7 @@ def fig_gist_search_trace():
             "Summary N1 (lowest price = 1)",
             "prices: [1, 2]   tin range: [450, 520]",
             "Ancestor Bloom: {S3, R2, C1, D1, root}",
-            "Step 1 (popped first: lowest price):",
+            "Step 1 (popped first: lowest sort key):",
             "No R1 in range or Bloom -> SKIP SUBTREE",
             RED_FILL,
             RED,
@@ -281,7 +281,7 @@ def fig_gist_search_trace():
             "Summary N2 (lowest price = 3)",
             "prices: [3, 5]   tin range: [50, 220]",
             "Ancestor Bloom: {S1, S2, R1, C1, D1, root}",
-            "Step 2 (popped second: next price):",
+            "Step 2 (popped second: next sort key):",
             "Matches R1 -> READ LEAF PAGE",
             GREEN_FILL,
             GREEN,
@@ -293,7 +293,7 @@ def fig_gist_search_trace():
             "prices: [7, 9]   tin range: [120, 300]",
             "Ancestor Bloom: {S1, S2, R1, C1, D1, root}",
             "Step 3 (still waiting in priority queue):",
-            "Page already has 2 rows -> STOP",
+            "LIMIT 2 satisfied -> STOP",
             "#f9fafb",
             GRAY,
             rx + 516,
@@ -333,71 +333,71 @@ def fig_gist_search_trace():
 def fig_engine_architecture():
     body = []
 
-    body.append(rect(16, 22, 210, 272, fill="#f9fafb", stroke="#9ca3af", sw=1.2, rx=8, dash="5 3"))
-    body.append(text(121, 44, "Database Clients", size=14, weight="bold", anchor="middle"))
-    body.append(text(121, 61, "(Apps, APIs, BI Tools, AI Agents)", size=11.2, fill=GRAY, anchor="middle"))
+    body.append(rect(16, 22, 214, 272, fill="#f9fafb", stroke="#9ca3af", sw=1.2, rx=8, dash="5 3"))
+    body.append(text(123, 44, "Plain-SQL Clients", size=14, weight="bold", anchor="middle"))
+    body.append(text(123, 61, "(Standard ORDER BY ... LIMIT P)", size=11.0, fill=GRAY, anchor="middle"))
 
     callers = [
-        ("Administrator role", "Schema migrations and setup", 80),
-        ("Direct role", "Fixed principal + scope ceiling", 148),
-        ("Delegate role", "Pooled API switching principal", 216),
+        ("Track 1: Stateless Pool", "WHERE visible(res, subj, perm)", 80),
+        ("Track 2A: Scoped Login", "Per-principal DB role + ceiling", 148),
+        ("Track 2B: Delegate Pool", "PostgREST / OIDC + FORCE RLS", 216),
     ]
     for title, sub, y in callers:
-        body.append(rect(30, y, 182, 54, fill="#ffffff", stroke=LINE, sw=1.2, rx=6))
-        body.append(text(121, y + 22, title, size=12.5, weight="bold", anchor="middle"))
-        body.append(text(121, y + 40, sub, size=11, fill=GRAY, anchor="middle"))
+        body.append(rect(28, y, 190, 54, fill="#ffffff", stroke=LINE, sw=1.2, rx=6))
+        body.append(text(123, y + 22, title, size=12.2, weight="bold", anchor="middle"))
+        body.append(text(123, y + 40, sub, size=10.6, fill=GRAY, anchor="middle"))
 
     body.append(rect(264, 16, 720, 284, fill="#ffffff", stroke=BLUE, sw=2.0, rx=10))
     body.append(rect(264, 16, 720, 30, fill=BLUE_FILL, stroke=BLUE, sw=1.5, rx=6))
-    body.append(text(624, 36, "PostgreSQL Server  --  Mandatory In-Engine Authorization Boundary (Single Transaction Snapshot)", size=13.3, weight="bold", fill=BLUE, anchor="middle"))
+    body.append(text(624, 36, "PostgreSQL 17 + pg_ambit C Engine  (Single Database &amp; ACID Transaction Snapshot)", size=13.3, weight="bold", fill=BLUE, anchor="middle"))
 
-    body.append(line(226, 156, 262, 156, stroke=BLUE, sw=2.0, arrow="arrow-blue"))
+    body.append(line(230, 156, 262, 156, stroke=BLUE, sw=2.0, arrow="arrow-blue"))
 
     body.append(rect(282, 62, 224, 222, fill="#f8fafc", stroke=LINE, sw=1.3, rx=6))
     body.append(text(394, 83, "1. Identity &amp; Safety Hooks", size=13, weight="bold", anchor="middle"))
 
     body.append(rect(294, 96, 200, 68, fill=GREEN_FILL, stroke=GREEN, sw=1.2, rx=5))
-    body.append(text(394, 114, "Process-Memory Principal", size=12, weight="bold", fill=GREEN, anchor="middle"))
-    body.append(text(394, 130, "Not writable via SQL SET", size=10.8, fill=INK, anchor="middle"))
-    body.append(text(394, 145, "Auto-cleared on commit / abort", size=10.8, fill=INK, anchor="middle"))
+    body.append(text(394, 114, "Principal &amp; Group Resolver", size=11.8, weight="bold", fill=GREEN, anchor="middle"))
+    body.append(text(394, 130, "Expands active groups in C", size=10.8, fill=INK, anchor="middle"))
+    body.append(text(394, 145, "Process-memory delegate state", size=10.8, fill=INK, anchor="middle"))
 
     body.append(rect(294, 174, 200, 98, fill="#ffffff", stroke=LINE, sw=1.1, rx=5))
-    body.append(text(394, 192, "DDL &amp; Executor Guards", size=11.5, weight="bold", anchor="middle"))
-    body.append(text(394, 210, "- Blocks RLS / policy tampering", size=10.8, fill=INK, anchor="middle"))
-    body.append(text(394, 226, "- Enforces column write rules", size=10.8, fill=INK, anchor="middle"))
-    body.append(text(394, 242, "- Caps query timeout &amp; memory", size=10.8, fill=INK, anchor="middle"))
+    body.append(text(394, 192, "DDL Sync &amp; Policy Guards", size=11.5, weight="bold", anchor="middle"))
+    body.append(text(394, 210, "- EventTrigger mirrors B-trees", size=10.8, fill=INK, anchor="middle"))
+    body.append(text(394, 226, "- Blocks RLS / policy tampering", size=10.8, fill=INK, anchor="middle"))
+    body.append(text(394, 242, "- Enforces verb &amp; column rules", size=10.8, fill=INK, anchor="middle"))
     body.append(text(394, 258, "- Per-parent write concurrency", size=10.8, fill=INK, anchor="middle"))
 
     body.append(rect(528, 62, 208, 222, fill="#f8fafc", stroke=LINE, sw=1.3, rx=6))
-    body.append(text(632, 83, "2. Interval Algebra &amp; RLS", size=13, weight="bold", anchor="middle"))
+    body.append(text(632, 83, "2. Planner Hook &amp; Algebra", size=13, weight="bold", anchor="middle"))
 
-    body.append(rect(540, 96, 184, 78, fill=AMBER_FILL, stroke=AMBER, sw=1.2, rx=5))
-    body.append(text(632, 114, "Query Auth Summary", size=12, weight="bold", fill=AMBER, anchor="middle"))
-    body.append(text(632, 131, "(Grants &#x2229; Scope) \\ Inactive", size=11, fill=INK, anchor="middle"))
-    body.append(text(632, 147, "+ Ancestor-only Bloom probes", size=10.8, fill=INK, anchor="middle"))
-    body.append(text(632, 163, "Evaluated once per statement", size=10.5, fill=GRAY, anchor="middle"))
+    body.append(rect(540, 96, 184, 82, fill=AMBER_FILL, stroke=AMBER, sw=1.2, rx=5))
+    body.append(text(632, 114, "set_rel_pathlist_hook", size=11.8, weight="bold", fill=AMBER, anchor="middle"))
+    body.append(text(632, 131, "Matches ORDER BY + prefixes", size=10.6, fill=INK, anchor="middle"))
+    body.append(text(632, 147, "(Grants &#x2229; Scope) \\ Inactive", size=10.8, fill=INK, anchor="middle"))
+    body.append(text(632, 163, "+ Ancestor-only Bloom probes", size=10.6, fill=GRAY, anchor="middle"))
 
-    body.append(rect(540, 186, 184, 86, fill=RED_FILL, stroke=RED, sw=1.2, rx=5))
-    body.append(text(632, 205, "FORCE ROW LEVEL SECURITY", size=11.5, weight="bold", fill=RED, anchor="middle"))
-    body.append(text(632, 223, "Exact interval check on row", size=11, fill=INK, anchor="middle"))
-    body.append(text(632, 240, "Applies to every SELECT,", size=10.8, fill=INK, anchor="middle"))
-    body.append(text(632, 255, "INSERT, UPDATE, DELETE", size=10.8, fill=INK, anchor="middle"))
+    body.append(rect(540, 188, 184, 84, fill=RED_FILL, stroke=RED, sw=1.2, rx=5))
+    body.append(text(632, 206, "Exact Row Verification", size=11.5, weight="bold", fill=RED, anchor="middle"))
+    body.append(text(632, 223, "Track 1: LEAKPROOF visible()", size=10.6, fill=INK, anchor="middle"))
+    body.append(text(632, 239, "Track 2: Mandatory FORCE RLS", size=10.6, fill=INK, anchor="middle"))
+    body.append(text(632, 255, "Zero false-positive leakage", size=10.6, fill=INK, anchor="middle"))
 
     body.append(rect(758, 62, 210, 222, fill="#f8fafc", stroke=LINE, sw=1.3, rx=6))
-    body.append(text(863, 83, "3. Subtree-Aware GiST", size=13, weight="bold", anchor="middle"))
+    body.append(text(863, 83, "3. Composite GiST Scan", size=13, weight="bold", anchor="middle"))
 
     body.append(rect(770, 96, 186, 92, fill=BLUE_FILL, stroke=BLUE, sw=1.3, rx=5))
-    body.append(text(863, 114, "One Index per Sort Order", size=12, weight="bold", fill=BLUE, anchor="middle"))
-    body.append(text(863, 132, "- Single entry per table row", size=10.8, fill=INK, anchor="middle"))
-    body.append(text(863, 148, "- Bottom-up sorted build", size=10.8, fill=INK, anchor="middle"))
-    body.append(text(863, 164, "- Best-first priority queue", size=10.8, fill=INK, anchor="middle"))
-    body.append(text(863, 180, "- 3-layer subtree pruning", size=10.8, fill=INK, anchor="middle"))
+    body.append(text(863, 114, "AmbitSubtreeIndexScan", size=11.8, weight="bold", fill=BLUE, anchor="middle"))
+    body.append(text(863, 132, "- 64-byte composite sort_bytes", size=10.6, fill=INK, anchor="middle"))
+    body.append(text(863, 148, "- Best-first priority queue", size=10.6, fill=INK, anchor="middle"))
+    body.append(text(863, 164, "- 3-layer subtree pruning", size=10.6, fill=INK, anchor="middle"))
+    body.append(text(863, 180, "- SortSupport tie-breaking", size=10.6, fill=INK, anchor="middle"))
 
     body.append(rect(770, 198, 186, 74, fill="#ffffff", stroke=LINE, sw=1.1, rx=5))
-    body.append(text(863, 217, "Application Table", size=12, weight="bold", anchor="middle"))
-    body.append(text(863, 234, "Rows + compact sort key", size=10.8, fill=INK, anchor="middle"))
-    body.append(text(863, 250, "Updated atomically inside", size=10.5, fill=GRAY, anchor="middle"))
-    body.append(text(863, 264, "the writing transaction", size=10.5, fill=GRAY, anchor="middle"))
+    body.append(text(863, 217, "Single-Copy Storage", size=12, weight="bold", anchor="middle"))
+    body.append(text(863, 234, "1 entry/row per B-tree index", size=10.8, fill=INK, anchor="middle"))
+    body.append(text(863, 250, "NSN split-safe &amp; MVCC-exact", size=10.5, fill=GRAY, anchor="middle"))
+    body.append(text(863, 264, "inside writing transaction", size=10.5, fill=GRAY, anchor="middle"))
 
     body.append(line(506, 130, 538, 130, stroke=LINE, sw=1.5, arrow=True))
     body.append(line(736, 140, 768, 140, stroke=BLUE, sw=1.5, arrow="arrow-blue"))

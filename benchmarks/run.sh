@@ -2,12 +2,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-IMAGE="${AMBIT_IMAGE:-ambitdb:dev}"
-CONTAINER="ambitdb-bench-1m"
-PORT="${BENCH_PG_PORT:-55433}"
+IMAGE="${AMBIT_IMAGE:-ambitdb:v060}"
+CONTAINER="${AMBIT_CONTAINER:-ambit_bench_v060}"
+PORT="${BENCH_PG_PORT:-15439}"
 
 cleanup() {
-    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    docker rm -fv "$CONTAINER" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 

@@ -23,7 +23,40 @@ public sealed record AmbitPrincipalRecord(
     string Id,
     string PrincipalType,
     string DisplayName,
-    bool IsActive);
+    bool IsActive,
+    DateTimeOffset? ExpiresAt = null)
+{
+    public AmbitPrincipalRecord(string id, string principalType, string displayName, bool isActive)
+        : this(id, principalType, displayName, isActive, null)
+    {
+    }
+}
+
+public sealed record AmbitPrincipalLogin(
+    string PgRole,
+    string Password,
+    string PrincipalId,
+    string? ScopeResourceId)
+{
+    /// <summary>
+    /// Builds a ready-to-use Npgsql connection string from <paramref name="baseConnectionString"/> with
+    /// <c>Username</c> and <c>Password</c> replaced by this principal login's credentials.
+    /// </summary>
+    public string BuildConnectionString(string baseConnectionString, bool disableResetOnClose = true)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(baseConnectionString);
+
+        var builder = new NpgsqlConnectionStringBuilder(baseConnectionString)
+        {
+            Username = PgRole,
+            Password = Password
+        };
+        if (disableResetOnClose)
+            builder.NoResetOnClose = true;
+
+        return builder.ConnectionString;
+    }
+}
 
 public sealed record AmbitGroupMemberRecord(
     string GroupId,
@@ -90,6 +123,14 @@ public interface IAmbitAdminClient
         string kind = "user",
         string? displayName = null,
         bool isActive = true,
+        CancellationToken cancellationToken = default);
+
+    Task UpsertPrincipalAsync(
+        string principalId,
+        string kind,
+        string? displayName,
+        bool isActive,
+        DateTimeOffset? expiresAt,
         CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<AmbitPrincipalRecord>> GetPrincipalsAsync(
@@ -200,6 +241,53 @@ public interface IAmbitAdminClient
         string principalId,
         string permissionKey,
         string resourceId,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> AllowsAsync(
+        string principalId,
+        string permission,
+        string resourceId,
+        CancellationToken cancellationToken = default);
+
+    Task<AmbitPermissionMatrix> AllowsBatchAsync(
+        string principalId,
+        IReadOnlyList<string> permissions,
+        IReadOnlyList<string> resourceIds,
+        CancellationToken cancellationToken = default);
+
+    Task<string> GrantRoleAsync(
+        string subjectId,
+        string roleKey,
+        string resourceId,
+        DateTimeOffset? validFrom = null,
+        DateTimeOffset? validUntil = null,
+        CancellationToken cancellationToken = default);
+
+    Task<int> RevokeRoleAsync(
+        string subjectId,
+        string roleKey,
+        string resourceId,
+        CancellationToken cancellationToken = default);
+
+    Task IndexTableAsync(
+        string tableName,
+        string resourceColumn = "resource_id",
+        string? resourceType = null,
+        bool ownsResource = false,
+        string? parentColumn = null,
+        string? parentTable = null,
+        string? creatorRoleKey = null,
+        CancellationToken cancellationToken = default);
+
+    Task<AmbitPrincipalLogin> CreatePrincipalLoginAsync(
+        string principalId,
+        string? password = null,
+        string? scopeResourceId = null,
+        bool readOnly = false,
+        CancellationToken cancellationToken = default);
+
+    Task<int> RevokePrincipalLoginAsync(
+        string principalId,
         CancellationToken cancellationToken = default);
 
     Task ProtectTableAsync(
@@ -385,6 +473,19 @@ public sealed class AmbitAdminClient : IAmbitAdminClient, IAsyncDisposable, IDis
     {
         await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await AmbitDbAdmin.UpsertPrincipalAsync(conn, principalId, kind, displayName ?? string.Empty, isActive, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task UpsertPrincipalAsync(
+        string principalId,
+        string kind,
+        string? displayName,
+        bool isActive,
+        DateTimeOffset? expiresAt,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await AmbitDbAdmin.UpsertPrincipalAsync(conn, principalId, kind, displayName ?? string.Empty, isActive, expiresAt, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -588,6 +689,89 @@ public sealed class AmbitAdminClient : IAmbitAdminClient, IAsyncDisposable, IDis
     {
         await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         return await AmbitDbAdmin.CanAsync(conn, principalId, permissionKey, resourceId, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<bool> AllowsAsync(
+        string principalId,
+        string permission,
+        string resourceId,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return await AmbitDbAdmin.AllowsAsync(conn, principalId, permission, resourceId, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<AmbitPermissionMatrix> AllowsBatchAsync(
+        string principalId,
+        IReadOnlyList<string> permissions,
+        IReadOnlyList<string> resourceIds,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return await AmbitDbAdmin.AllowsBatchAsync(conn, principalId, permissions, resourceIds, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<string> GrantRoleAsync(
+        string subjectId,
+        string roleKey,
+        string resourceId,
+        DateTimeOffset? validFrom = null,
+        DateTimeOffset? validUntil = null,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return await AmbitDbAdmin.GrantRoleAsync(conn, subjectId, roleKey, resourceId, validFrom, validUntil, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<int> RevokeRoleAsync(
+        string subjectId,
+        string roleKey,
+        string resourceId,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return await AmbitDbAdmin.RevokeRoleAsync(conn, subjectId, roleKey, resourceId, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task IndexTableAsync(
+        string tableName,
+        string resourceColumn = "resource_id",
+        string? resourceType = null,
+        bool ownsResource = false,
+        string? parentColumn = null,
+        string? parentTable = null,
+        string? creatorRoleKey = null,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await AmbitDbAdmin.IndexTableAsync(
+            conn, tableName, resourceColumn, resourceType, ownsResource, parentColumn, parentTable, creatorRoleKey, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<AmbitPrincipalLogin> CreatePrincipalLoginAsync(
+        string principalId,
+        string? password = null,
+        string? scopeResourceId = null,
+        bool readOnly = false,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return await AmbitDbAdmin.CreatePrincipalLoginAsync(conn, principalId, password, scopeResourceId, readOnly, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<int> RevokePrincipalLoginAsync(
+        string principalId,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return await AmbitDbAdmin.RevokePrincipalLoginAsync(conn, principalId, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -1455,7 +1639,7 @@ public static partial class AmbitDbAdmin
             cmd.Parameters.AddWithValue(principalType);
         }
         var where = conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions);
-        cmd.CommandText = $"SELECT id, principal_type, display_name, is_active FROM ambit.principals{where} ORDER BY display_name, id";
+        cmd.CommandText = $"SELECT id, principal_type, display_name, is_active, expires_at FROM ambit.principals{where} ORDER BY display_name, id";
 
         var list = new List<AmbitPrincipalRecord>();
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -1465,7 +1649,8 @@ public static partial class AmbitDbAdmin
                 reader.GetString(0),
                 reader.GetString(1),
                 reader.GetString(2),
-                reader.GetBoolean(3)));
+                reader.GetBoolean(3),
+                reader.IsDBNull(4) ? null : reader.GetFieldValue<DateTimeOffset>(4)));
         }
         return list;
     }
@@ -1843,5 +2028,233 @@ public static partial class AmbitDbAdmin
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             list.Add(reader.GetString(0));
         return list;
+    }
+
+    public static async Task UpsertPrincipalAsync(
+        NpgsqlConnection connection,
+        string id,
+        string principalType,
+        string displayName,
+        bool isActive,
+        DateTimeOffset? expiresAt,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+
+        await using var cmd = new NpgsqlCommand(
+            "SELECT ambit.upsert_principal($1, $2, $3, $4, $5)", connection);
+        cmd.Parameters.AddWithValue(id);
+        cmd.Parameters.AddWithValue(principalType);
+        cmd.Parameters.AddWithValue(displayName ?? string.Empty);
+        cmd.Parameters.AddWithValue(isActive);
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            NpgsqlDbType = NpgsqlDbType.TimestampTz,
+            Value = (object?)expiresAt ?? DBNull.Value
+        });
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async Task<bool> AllowsAsync(
+        NpgsqlConnection connection,
+        string principalId,
+        string permission,
+        string resourceId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        if (string.IsNullOrWhiteSpace(principalId) ||
+            string.IsNullOrWhiteSpace(permission) ||
+            string.IsNullOrWhiteSpace(resourceId))
+        {
+            return false;
+        }
+
+        await using var cmd = new NpgsqlCommand("SELECT ambit.allows($1, $2, $3)", connection);
+        cmd.Parameters.AddWithValue(principalId);
+        cmd.Parameters.AddWithValue(permission);
+        cmd.Parameters.AddWithValue(resourceId);
+        return await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
+    }
+
+    public static async Task<AmbitPermissionMatrix> AllowsBatchAsync(
+        NpgsqlConnection connection,
+        string principalId,
+        IReadOnlyList<string> permissions,
+        IReadOnlyList<string> resourceIds,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(permissions);
+        ArgumentNullException.ThrowIfNull(resourceIds);
+
+        if (string.IsNullOrWhiteSpace(principalId))
+            return AmbitPermissionMatrix.Empty;
+
+        var uniquePerms = permissions
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        var uniqueResources = resourceIds
+            .Where(r => !string.IsNullOrWhiteSpace(r))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        if (uniquePerms.Length == 0 || uniqueResources.Length == 0)
+            return AmbitPermissionMatrix.Empty;
+
+        await using var cmd = new NpgsqlCommand(
+            "SELECT permission, resource_id, allowed FROM ambit.allows_batch($1, $2, $3)", connection);
+        cmd.Parameters.AddWithValue(principalId);
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text,
+            Value = uniquePerms
+        });
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text,
+            Value = uniqueResources
+        });
+
+        var map = new Dictionary<(string PermissionKey, string ResourceId), bool>(uniquePerms.Length * uniqueResources.Length);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            map[(reader.GetString(0), reader.GetString(1))] = reader.GetBoolean(2);
+        }
+
+        return new AmbitPermissionMatrix(map);
+    }
+
+    public static async Task<string> GrantRoleAsync(
+        NpgsqlConnection connection,
+        string subjectId,
+        string roleKey,
+        string resourceId,
+        DateTimeOffset? validFrom = null,
+        DateTimeOffset? validUntil = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(subjectId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(roleKey);
+        ArgumentException.ThrowIfNullOrWhiteSpace(resourceId);
+
+        await using var cmd = new NpgsqlCommand(
+            "SELECT ambit.grant_role($1, $2, $3, $4, $5)", connection);
+        cmd.Parameters.AddWithValue(subjectId);
+        cmd.Parameters.AddWithValue(roleKey);
+        cmd.Parameters.AddWithValue(resourceId);
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = (object?)validFrom ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = (object?)validUntil ?? DBNull.Value });
+        return (string)(await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+    }
+
+    public static async Task<int> RevokeRoleAsync(
+        NpgsqlConnection connection,
+        string subjectId,
+        string roleKey,
+        string resourceId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(subjectId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(roleKey);
+        ArgumentException.ThrowIfNullOrWhiteSpace(resourceId);
+
+        await using var cmd = new NpgsqlCommand(
+            "SELECT ambit.revoke_role($1, $2, $3)", connection);
+        cmd.Parameters.AddWithValue(subjectId);
+        cmd.Parameters.AddWithValue(roleKey);
+        cmd.Parameters.AddWithValue(resourceId);
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
+    }
+
+    public static async Task IndexTableAsync(
+        NpgsqlConnection connection,
+        string tableName,
+        string resourceColumn = "resource_id",
+        string? resourceType = null,
+        bool ownsResource = false,
+        string? parentColumn = null,
+        string? parentTable = null,
+        string? creatorRoleKey = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(resourceColumn);
+
+        await using var cmd = new NpgsqlCommand("""
+            SELECT ambit.index_table(
+                p_table           => $1::regclass,
+                p_resource_column => $2,
+                p_resource_type   => $3,
+                p_owns_resource   => $4,
+                p_parent_column   => $5,
+                p_parent_table    => CASE WHEN $6 IS NULL THEN NULL ELSE $6::regclass END,
+                p_creator_role    => $7
+            )
+            """, connection);
+        cmd.Parameters.AddWithValue(tableName);
+        cmd.Parameters.AddWithValue(resourceColumn);
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)resourceType ?? DBNull.Value });
+        cmd.Parameters.AddWithValue(ownsResource);
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)parentColumn ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)parentTable ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)creatorRoleKey ?? DBNull.Value });
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async Task<AmbitPrincipalLogin> CreatePrincipalLoginAsync(
+        NpgsqlConnection connection,
+        string principalId,
+        string? password = null,
+        string? scopeResourceId = null,
+        bool readOnly = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(principalId);
+
+        await using var cmd = new NpgsqlCommand("""
+            SELECT pg_role, password, principal_id, scope_resource_id
+            FROM ambit.create_principal_login(
+                p_principal_id      => $1,
+                p_password          => $2,
+                p_scope_resource_id => $3,
+                p_read_only         => $4
+            )
+            """, connection);
+        cmd.Parameters.AddWithValue(principalId);
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)password ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)scopeResourceId ?? DBNull.Value });
+        cmd.Parameters.AddWithValue(readOnly);
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException($"ambit.create_principal_login returned no row for '{principalId}'.");
+
+        return new AmbitPrincipalLogin(
+            reader.GetString(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            reader.IsDBNull(3) ? null : reader.GetString(3));
+    }
+
+    public static async Task<int> RevokePrincipalLoginAsync(
+        NpgsqlConnection connection,
+        string principalId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(principalId);
+
+        await using var cmd = new NpgsqlCommand(
+            "SELECT ambit.revoke_principal_login(p_principal_id => $1)", connection);
+        cmd.Parameters.AddWithValue(principalId);
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
     }
 }

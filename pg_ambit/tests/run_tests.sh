@@ -1206,11 +1206,11 @@ expect_sql_val "Self-type ancestor guard (resource_id IS org:a, ancestor_type='o
 expect_sql_err "Self-type ancestor guard (resource_id IS org:a, ancestor_type='org') REJECTS cross-tenant user:bob (42501)" test_05 adv_alice \
     "SELECT ambit.run('list.share_guarded', '{\"resource_id\":\"org:a\",\"target_principal\":\"user:bob\",\"role_key\":\"list_viewer\",\"ancestor_type\":\"org\"}'::jsonb);" "42501"
 
-# 5.22 Live 1.0 DB Compatibility (before UPDATE) + Clean 1.0 -> 1.1 -> 1.2 Upgrade Path
+# 5.22 Live 1.0 DB Compatibility (before UPDATE) + Clean 1.0 -> 1.1 -> 1.2 -> 1.3 Upgrade Path
 echo ""
-echo "=== Test 5.22: Live 1.0 Compatibility & pg_ambit 1.0 -> 1.1 -> 1.2 Upgrade ==="
-expect_sql_val "ambit_template pre-installs pg_ambit version 1.2" test_05 postgres \
-    "SELECT extversion FROM pg_extension WHERE extname = 'pg_ambit';" "1.2"
+echo "=== Test 5.22: Live 1.0 Compatibility & pg_ambit 1.0 -> 1.1 -> 1.2 -> 1.3 Upgrade ==="
+expect_sql_val "ambit_template pre-installs pg_ambit version 1.3" test_05 postgres \
+    "SELECT extversion FROM pg_extension WHERE extname = 'pg_ambit';" "1.3"
 
 run_psql postgres postgres -c "CREATE DATABASE test_upgrade;" >/dev/null
 expect_sql_ok "Install pg_ambit VERSION '1.0' on fresh DB" test_upgrade postgres \
@@ -1313,6 +1313,548 @@ expect_sql_ok "ALTER EXTENSION pg_ambit UPDATE TO '1.2' succeeds cleanly" test_u
     "ALTER EXTENSION pg_ambit UPDATE TO '1.2';"
 expect_sql_val "Upgraded 1.2 DB registers GiST sortsupport (proc 11) and custom @> restrict estimator" test_upgrade postgres \
     "SELECT (SELECT count(*) FROM pg_amproc p JOIN pg_opfamily f ON f.oid = p.amprocfamily WHERE f.opfname = 'ambit_key_ops' AND p.amprocnum = 11) = 1 AND (SELECT oprrest::regproc::text FROM pg_operator WHERE oprname = '@>' AND oprleft = 'ambit.ambit_key'::regtype) = 'ambit_sys.key_matches_restrict';" "t"
+
+expect_sql_ok "ALTER EXTENSION pg_ambit UPDATE TO '1.3' migrates existing protected tables to indexed _ambit_tin RLS" test_upgrade postgres \
+    "ALTER EXTENSION pg_ambit UPDATE TO '1.3';"
+expect_sql_val "Upgraded 1.3 DB backfilled _ambit_tin, created ambit_tin_ops GiST, and upgraded RLS policy" test_upgrade postgres \
+    "SELECT (SELECT count(*) FROM upg.docs WHERE _ambit_tin IS NULL) = 0
+        AND (SELECT count(*) FROM pg_indexes WHERE schemaname = 'upg' AND tablename = 'docs' AND indexdef LIKE '%ambit_tin_ops%') = 1
+        AND (SELECT qual FROM pg_policies WHERE schemaname = 'upg' AND tablename = 'docs' AND policyname = 'ambit_select') LIKE '%<@%';" "t"
+expect_sql_val "Upgraded 1.3 DB serves existing rows via indexed _ambit_tin RLS cleanly" test_upgrade upg_del \
+    "BEGIN; SELECT ambit.set_principal('user:u_alice'); SELECT count(*) FROM upg.docs; COMMIT;" "2"
+expect_sql_err "Upgraded 1.3 DB blocks direct non-admin UPDATE to _ambit_tin (42501)" test_upgrade upg_del \
+    "BEGIN; SELECT ambit.set_principal('user:u_alice'); UPDATE upg.docs SET _ambit_tin = 1; COMMIT;" "42501"
+expect_sql_val "Upgraded 1.3 DB overwrites caller-spoofed _ambit_tin on INSERT with authoritative resource tin" test_upgrade upg_del \
+    "BEGIN; SELECT ambit.set_principal('user:u_alice');
+     INSERT INTO upg.docs (title, _ambit_tin) VALUES ('SpoofAttempt', 999999999);
+     COMMIT;
+     SELECT 'ok';" "ok"
+expect_sql_val "Spoofed _ambit_tin row actually stored authoritative ambit.resources.tin" test_upgrade postgres \
+    "SELECT d._ambit_tin = r.tin FROM upg.docs d JOIN ambit.resources r ON r.id = d.resource_id WHERE d.title = 'SpoofAttempt';" "t"
+expect_sql_err "Upgraded 1.3 DB revokes PUBLIC EXECUTE on ambit.protect_table (42501)" test_upgrade upg_del \
+    "SELECT ambit.protect_table('upg.docs'::regclass, 'doc', 'docs.read');" "42501"
+expect_sql_err "Upgraded 1.3 DB revokes PUBLIC EXECUTE on ambit.create_sort_index (42501)" test_upgrade upg_del \
+    "SELECT ambit.create_sort_index('upg.docs'::regclass, 'idx_bad', 'title', 'id');" "42501"
+expect_sql_val "Upgraded 1.3 DB mirrored existing B-tree into ambit_sys.ckey_indexes and supports ambit.allows + ambit.visible" test_upgrade postgres \
+    "SELECT EXISTS (SELECT 1 FROM ambit_sys.ckey_indexes WHERE table_regclass = 'upg.docs'::regclass)
+        AND ambit.allows('user:u_alice', 'docs.read', (SELECT resource_id FROM upg.docs LIMIT 1))
+        AND (NOT ambit.allows('user:u_alice', 'docs.read', 'doc:nonexistent'))
+        AND ambit.visible((SELECT resource_id FROM upg.docs LIMIT 1), 'user:u_alice', 'docs.read');" "t"
+
+# 5.23 Automatic Indexed RLS Planner Selection (Zero Sort Indexes) + Text/Timestamptz/String-PK Sort Indexes
+echo ""
+echo "=== Test 5.23: Automatic Indexed RLS Planner Selection & Generalized Sort Indexes ==="
+run_psql postgres postgres -c "CREATE DATABASE test_v13_features TEMPLATE ambit_template;" >/dev/null
+expect_sql_ok "Build 20,000-row multi-tenant schema with string PKs, timestamptz, and ZERO Ambit sort indexes" test_v13_features postgres \
+    "CREATE SCHEMA app13;
+     CREATE ROLE app13_del LOGIN NOSUPERUSER PASSWORD 'test';
+     SELECT ambit.register_db_role('app13_del', 'delegate');
+     SELECT ambit.define_resource_type('root');
+     SELECT ambit.define_resource_type('org', ARRAY['root']);
+     SELECT ambit.define_resource_type('checklist', ARRAY['org']);
+     SELECT ambit.define_role('viewer', ARRAY['chk.read']);
+     INSERT INTO ambit.principals (id, principal_type, display_name) VALUES
+         ('user:admin', 'user', 'Admin'),
+         ('user:org42', 'user', 'Org 42');
+     INSERT INTO ambit.resources (id, parent_id, resource_type, name, is_active, tin, tout)
+     VALUES ('root', NULL, 'root', 'Root', true, 1, 2);
+     INSERT INTO ambit.resources (id, parent_id, resource_type, name, is_active, tin, tout)
+     SELECT 'org:' || g, 'root', 'org', 'Org ' || g, true, 1, 2 FROM generate_series(1, 200) g;
+     INSERT INTO ambit.resources (id, parent_id, resource_type, name, is_active, tin, tout)
+     SELECT 'chk:' || g, 'org:' || (((g - 1) / 100) + 1), 'checklist', 'Checklist ' || g, true, 1, 2
+     FROM generate_series(1, 20000) g;
+     SELECT ambit.rebuild_euler_tree();
+     INSERT INTO ambit.grants (subject_id, role_id, resource_id) VALUES
+         ('user:admin', 'viewer', 'root'),
+         ('user:org42', 'viewer', 'org:42');
+     CREATE TABLE app13.checklists (
+         id          text PRIMARY KEY,
+         resource_id text NOT NULL UNIQUE REFERENCES ambit.resources(id),
+         title       text NOT NULL,
+         created_at  timestamptz NOT NULL
+     );
+     CREATE INDEX idx_app13_title ON app13.checklists (title, id);
+     INSERT INTO app13.checklists (id, resource_id, title, created_at)
+     SELECT 'chk_' || lpad(g::text, 6, '0'), 'chk:' || g,
+            'Checklist ' || lpad(((g * 7919) % 20000)::text, 5, '0'),
+            TIMESTAMPTZ '2026-01-01T00:00:00Z' + (g || ' seconds')::interval
+     FROM generate_series(1, 20000) g;
+     SELECT ambit.protect_table('app13.checklists'::regclass, 'checklist', 'chk.read');
+     ANALYZE app13.checklists;"
+
+PLAN_SPARSE_UNINDEXED=$(run_psql test_v13_features app13_del -c "BEGIN; SELECT ambit.set_principal('user:org42'); EXPLAIN (COSTS OFF) SELECT id, title FROM app13.checklists ORDER BY created_at LIMIT 20; COMMIT;")
+if echo "$PLAN_SPARSE_UNINDEXED" | grep -q "_ambit_tin_.*_idx"; then
+    record_pass "Sparse tenant (0.5%) unindexed ORDER BY created_at LIMIT 20 automatically uses _ambit_tin GiST index"
+else
+    record_fail "Expected _ambit_tin GiST index for sparse unindexed sort, got: $PLAN_SPARSE_UNINDEXED"
+fi
+
+PLAN_SPARSE=$(run_psql test_v13_features app13_del -c "BEGIN; SELECT ambit.set_principal('user:org42'); EXPLAIN (COSTS OFF) SELECT id, title FROM app13.checklists ORDER BY title, id LIMIT 20; COMMIT;")
+if echo "$PLAN_SPARSE" | grep -Eq "AmbitSubtreeIndexScan|_ambit_tin_.*_idx"; then
+    record_pass "Sparse tenant (0.5%) indexed ORDER BY title, id LIMIT 20 automatically uses AmbitSubtreeIndexScan"
+else
+    record_fail "Expected AmbitSubtreeIndexScan for sparse tenant indexed sort, got: $PLAN_SPARSE"
+fi
+
+PLAN_ADMIN=$(run_psql test_v13_features app13_del -c "BEGIN; SELECT ambit.set_principal('user:admin'); EXPLAIN (COSTS OFF) SELECT id, title FROM app13.checklists ORDER BY title, id LIMIT 20; COMMIT;")
+if echo "$PLAN_ADMIN" | grep -q "idx_app13_title"; then
+    record_pass "Admin (100%) plain SQL ORDER BY title LIMIT 20 automatically uses normal B-tree idx_app13_title"
+else
+    record_fail "Expected idx_app13_title B-tree for admin, got: $PLAN_ADMIN"
+fi
+
+expect_sql_ok "Generalized create_sort_index works on text column + text PK and timestamptz column + text PK" test_v13_features postgres \
+    "SELECT ambit.create_sort_index('app13.checklists'::regclass, 'idx_app13_title_gist', 'title', 'id');
+     SELECT ambit.create_sort_index('app13.checklists'::regclass, 'idx_app13_created_gist', 'created_at', 'id');
+     ANALYZE app13.checklists;"
+
+expect_sql_val "Inclusive cursor (p_cursor_id => NULL) on text-PK GiST sort index matches exact page 1 + page 2 ordering" test_v13_features app13_del \
+    "BEGIN;
+     SELECT ambit.set_principal('user:org42');
+     WITH p1 AS (
+         SELECT id, created_at
+         FROM app13.checklists
+         WHERE _ambit_k_idx_app13_created_gist @> ambit.auth_query('chk.read', NULL, NULL, true)
+         ORDER BY _ambit_k_idx_app13_created_gist <-> ambit.auth_query('chk.read', NULL, NULL, true), created_at DESC, id DESC
+         LIMIT 10
+     ),
+     cur AS (
+         SELECT id, created_at, ambit.to_sort_val(created_at) AS sval FROM p1 ORDER BY created_at ASC, id ASC LIMIT 1
+     ),
+     p2 AS (
+         SELECT c.id
+         FROM app13.checklists c, cur
+         WHERE c._ambit_k_idx_app13_created_gist @> ambit.auth_query('chk.read', cur.sval, NULL, true)
+           AND (c.created_at < cur.created_at OR (c.created_at = cur.created_at AND c.id < cur.id))
+         ORDER BY c._ambit_k_idx_app13_created_gist <-> ambit.auth_query('chk.read', cur.sval, NULL, true), c.created_at DESC, c.id DESC
+         LIMIT 10
+     ),
+     gt AS (
+         SELECT id FROM app13.checklists ORDER BY created_at DESC, id DESC OFFSET 10 LIMIT 10
+     )
+     SELECT (SELECT array_agg(id) FROM p2) = (SELECT array_agg(id) FROM gt);
+     COMMIT;" "t"
+
+# 5.24 Unconstrained allowed_parents='{}' nested inserts must allocate expandable spans (never full rebuild!)
+echo ""
+echo "=== Test 5.24: Unconstrained allowed_parents='{}' Nested Insert Headroom ==="
+run_psql postgres postgres -c "CREATE DATABASE test_v13_unconstrained TEMPLATE ambit_template;" >/dev/null
+expect_sql_ok "Seed unconstrained-hierarchy schema (allowed_parents='{}' on all types)" test_v13_unconstrained postgres \
+    "SELECT ambit.define_resource_type('root');
+     SELECT ambit.define_resource_type('org');
+     SELECT ambit.define_resource_type('checklist');
+     SELECT ambit.define_resource_type('section');
+     SELECT ambit.define_resource_type('item');
+     INSERT INTO ambit.resources (id, parent_id, resource_type, name, is_active, tin, tout)
+     VALUES ('root', NULL, 'root', 'Root', true, 1, 2);
+     INSERT INTO ambit.resources (id, parent_id, resource_type, name, is_active, tin, tout)
+     SELECT 'org:' || g, 'root', 'org', 'Org ' || g, true, 1, 2 FROM generate_series(1, 50) g;
+     INSERT INTO ambit.resources (id, parent_id, resource_type, name, is_active, tin, tout)
+     SELECT 'chk:' || g, 'org:' || (((g - 1) % 50) + 1), 'checklist', 'Chk ' || g, true, 1, 2
+     FROM generate_series(1, 500) g;
+     SELECT ambit.rebuild_euler_tree();"
+
+ORG1_BEFORE=$(run_psql test_v13_unconstrained postgres -c "SELECT tin || ':' || tout FROM ambit.resources WHERE id = 'org:1';")
+expect_sql_ok "Dynamically insert checklist -> section -> 3 items under org:25" test_v13_unconstrained postgres \
+    "SELECT ambit.create_resource('chk:dyn1', 'org:25', 'checklist', 'Dynamic Checklist');
+     SELECT ambit.create_resource('sec:dyn1', 'chk:dyn1', 'section', 'Dynamic Section');
+     SELECT ambit.create_resource('itm:dyn1', 'sec:dyn1', 'item', 'Dynamic Item 1');
+     SELECT ambit.create_resource('itm:dyn2', 'sec:dyn1', 'item', 'Dynamic Item 2');
+     SELECT ambit.create_resource('itm:dyn3', 'sec:dyn1', 'item', 'Dynamic Item 3');"
+
+ORG1_AFTER=$(run_psql test_v13_unconstrained postgres -c "SELECT tin || ':' || tout FROM ambit.resources WHERE id = 'org:1';")
+if [ "$ORG1_BEFORE" = "$ORG1_AFTER" ]; then
+    record_pass "Unconstrained nested insert preserved unrelated org:1 Euler coordinates (ZERO full-tree rebuild!)"
+else
+    record_fail "Unconstrained nested insert triggered full-tree rebuild! org:1 changed $ORG1_BEFORE -> $ORG1_AFTER"
+fi
+
+expect_sql_val "Unconstrained checklist & section received expandable Euler spans with valid nesting" test_v13_unconstrained postgres \
+    "SELECT (c.tout - c.tin) > 1000
+        AND (s.tout - s.tin) > 10
+        AND o.tin < c.tin AND c.tin < s.tin AND s.tin < i.tin
+        AND i.tout < s.tout AND s.tout < c.tout AND c.tout < o.tout
+     FROM ambit.resources o, ambit.resources c, ambit.resources s, ambit.resources i
+     WHERE o.id = 'org:25' AND c.id = 'chk:dyn1' AND s.id = 'sec:dyn1' AND i.id = 'itm:dyn3';" "t"
+
+# 5.25 pg_ambit 1.3 Two-Track Engine: Track 1 Stateless Surface, Composite AmbitSubtreeIndexScan, EventTrigger & Per-Principal Logins
+echo ""
+echo "=== Test 5.25: pg_ambit 1.3 Track 1 Stateless Surface, AmbitSubtreeIndexScan & Per-Principal Logins ==="
+run_psql postgres postgres -c "CREATE DATABASE test_v13_two_tracks TEMPLATE ambit_template;" >/dev/null
+
+expect_sql_ok "Seed Track 1 catalog via stateless mutators (ensure_resource auto-type, upsert_principal types, grant_role & add_group_member auto-registration)" test_v13_two_tracks postgres \
+    "CREATE SCHEMA t1;
+     CREATE SCHEMA t2;
+     SELECT ambit.ensure_resource('root', 'root', NULL, 'Root', true);
+     SELECT ambit.ensure_resource('org:' || g, 'org', 'root', 'Org ' || g, true) FROM generate_series(1, 100) g;
+     SELECT ambit.define_resource_type('checklist');
+     INSERT INTO ambit.resources (id, parent_id, resource_type, name, is_active, tin, tout)
+     SELECT 'chk:' || g, 'org:' || (((g - 1) / 50) + 1), 'checklist', 'Checklist ' || g, true, 1, 2
+     FROM generate_series(1, 5000) g;
+     SELECT ambit.rebuild_euler_tree();
+     SELECT ambit.define_role('viewer', ARRAY['chk.read']);
+     SELECT ambit.define_role('editor', ARRAY['chk.read', 'chk.write']);
+     SELECT ambit.define_role('ephemeral_role', ARRAY['chk.temp']);
+     SELECT ambit.upsert_principal('svc:expired', 'service', 'Expired Service', true, now() - interval '1 minute');
+     SELECT ambit.upsert_principal('svc:active', 'service', 'Active Service', true, now() + interval '1 hour');
+     SELECT ambit.upsert_principal('sa:bot', 'service_account', 'SA Bot', true, NULL);
+     SELECT ambit.upsert_principal('agent:helper', 'agent', 'Agent Helper', true, NULL);"
+
+expect_sql_val "delete_role removes ephemeral_role cleanly and returns 1" test_v13_two_tracks postgres \
+    "SELECT ambit.delete_role('ephemeral_role');" "1"
+
+expect_sql_val "grant_role auto-registers missing user principal and deduplicates on repeat upsert" test_v13_two_tracks postgres \
+    "CREATE TEMP TABLE g_first AS SELECT ambit.grant_role('user:org42', 'viewer', 'org:42') AS id;
+     CREATE TEMP TABLE g_second AS SELECT ambit.grant_role('user:org42', 'viewer', 'org:42', now() - interval '1 hour', now() + interval '1 day') AS id;
+     SELECT (SELECT id FROM g_first) = (SELECT id FROM g_second)
+        AND (SELECT count(*) = 1 FROM ambit.grants WHERE subject_id = 'user:org42' AND role_id = 'viewer' AND resource_id = 'org:42')
+        AND EXISTS (SELECT 1 FROM ambit.principals WHERE id = 'user:org42' AND principal_type = 'user');" "t"
+
+expect_sql_ok "Setup group membership & group grant via add_group_member + grant_role without prior upsert_principal" test_v13_two_tracks postgres \
+    "SELECT ambit.add_group_member('grp:org42_ops', 'user:grp_member');
+     SELECT ambit.grant_role('grp:org42_ops', 'viewer', 'org:42');"
+
+expect_sql_val "add_group_member auto-registers group + member principals and enables group grant inheritance" test_v13_two_tracks postgres \
+    "SELECT ambit.allows('user:grp_member', 'chk.read', 'chk:2055')
+        AND NOT ambit.allows('user:grp_member', 'chk.read', 'chk:1')
+        AND EXISTS (SELECT 1 FROM ambit.principals WHERE id = 'grp:org42_ops' AND principal_type = 'group')
+        AND EXISTS (SELECT 1 FROM ambit.principals WHERE id = 'user:grp_member' AND principal_type = 'user');" "t"
+
+expect_sql_ok "Grant expired/active service principals and expire grp:org42_ops" test_v13_two_tracks postgres \
+    "SELECT ambit.grant_role('svc:expired', 'viewer', 'org:42');
+     SELECT ambit.grant_role('svc:active', 'viewer', 'org:42');
+     SELECT ambit.upsert_principal('grp:org42_ops', 'group', 'Ops Expired', true, now() - interval '1 second');"
+
+expect_sql_val "expires_at halts direct principal and group-inherited access immediately by DB clock" test_v13_two_tracks postgres \
+    "SELECT (NOT ambit.allows('svc:expired', 'chk.read', 'chk:2055'))
+        AND (NOT ambit.visible('chk:2055', 'svc:expired', 'chk.read'))
+        AND ambit.allows('svc:active', 'chk.read', 'chk:2055')
+        AND (NOT ambit.allows('user:grp_member', 'chk.read', 'chk:2055'));" "t"
+
+expect_sql_ok "Clear expires_at on grp:org42_ops" test_v13_two_tracks postgres \
+    "SELECT ambit.upsert_principal('grp:org42_ops', 'group', 'Ops Active', true, NULL);"
+
+expect_sql_val "Clearing group expires_at immediately restores group-inherited access; NULL inputs return false" test_v13_two_tracks postgres \
+    "SELECT ambit.allows('user:grp_member', 'chk.read', 'chk:2055')
+        AND (NOT ambit.visible(NULL, 'user:org42', 'chk.read'))
+        AND (NOT ambit.visible('chk:2055', NULL, 'chk.read'))
+        AND (NOT ambit.visible('chk:2055', 'user:org42', NULL))
+        AND (NOT ambit.allows(NULL, 'chk.read', 'chk:2055'))
+        AND (NOT ambit.allows('user:unknown_ghost', 'chk.read', 'chk:2055'))
+        AND ambit.visible('chk:2055', ARRAY['svc:expired', 'user:grp_member'], 'chk.read')
+        AND (NOT ambit.visible('chk:1', ARRAY['svc:expired', 'user:grp_member'], 'chk.read'));" "t"
+
+expect_sql_val "allows_batch evaluates full permission x resource matrix accurately" test_v13_two_tracks postgres \
+    "SELECT string_agg(permission || ':' || resource_id || '=' || allowed::text, ',' ORDER BY permission, resource_id)
+     FROM ambit.allows_batch('user:org42', ARRAY['chk.read', 'chk.write'], ARRAY['chk:2055', 'chk:1']);" \
+    "chk.read:chk:1=false,chk.read:chk:2055=true,chk.write:chk:1=false,chk.write:chk:2055=false"
+
+expect_sql_ok "Seed ephemeral resource/grants/group for stateless cleanup mutators" test_v13_two_tracks postgres \
+    "SELECT ambit.ensure_resource('chk:ephem', 'checklist', 'org:42', 'Ephemeral', true);
+     SELECT ambit.grant_role('sa:bot', 'viewer', 'org:42');
+     SELECT ambit.grant_role('agent:helper', 'viewer', 'org:42');
+     SELECT ambit.add_group_member('grp:ephem', 'sa:bot');"
+
+expect_sql_val "Stateless revoke_role, revoke_grants, remove_group_member, set_resource_active, delete_resource work cleanly" test_v13_two_tracks postgres \
+    "SELECT (ambit.set_resource_active('chk:ephem', false) = 1)
+        AND (NOT ambit.allows('user:org42', 'chk.read', 'chk:ephem'))
+        AND (ambit.set_resource_active('chk:ephem', true) = 1)
+        AND ambit.allows('user:org42', 'chk.read', 'chk:ephem')
+        AND (ambit.revoke_role('sa:bot', 'viewer', 'org:42') = 1)
+        AND (ambit.revoke_grants(ARRAY['agent:helper'], ARRAY['viewer'], ARRAY['org:42']) = 1)
+        AND (ambit.remove_group_member('grp:ephem', 'sa:bot') = 1)
+        AND (ambit.delete_resource('chk:ephem') = 1);" "t"
+
+expect_sql_ok "Create Track 1 stateless table t1.checklists with normal ascending B-tree index and register via ambit.index_table (ZERO RLS!)" test_v13_two_tracks postgres \
+    "CREATE TABLE t1.checklists (
+         id          text PRIMARY KEY,
+         resource_id text NOT NULL REFERENCES ambit.resources(id),
+         status      text NOT NULL,
+         title       text NOT NULL,
+         created_at  timestamptz NOT NULL
+     );
+     CREATE INDEX idx_t1_chk_composite ON t1.checklists (status, created_at, id);
+     INSERT INTO t1.checklists (id, resource_id, status, title, created_at)
+     SELECT 'chk_' || lpad(g::text, 6, '0'),
+            'chk:' || g,
+            CASE (g % 3) WHEN 0 THEN 'open' WHEN 1 THEN 'closed' ELSE 'archived' END,
+            'Item ' || lpad(((g * 3137) % 5000)::text, 4, '0'),
+            TIMESTAMPTZ '2026-01-01T00:00:00Z' + ((g % 17) || ' minutes')::interval
+     FROM generate_series(1, 5000) g;
+     SELECT ambit.index_table('t1.checklists'::regclass, 'resource_id', 'checklist');
+     ANALYZE t1.checklists;"
+
+expect_sql_val "Track 1 table t1.checklists has ZERO RLS enabled (relrowsecurity = false)" test_v13_two_tracks postgres \
+    "SELECT (NOT relrowsecurity) AND (NOT relforcerowsecurity) FROM pg_class WHERE oid = 't1.checklists'::regclass;" "t"
+
+PLAN_T1_COMP=$(run_psql test_v13_two_tracks postgres -c "EXPLAIN (COSTS OFF) SELECT id, status, created_at FROM t1.checklists WHERE ambit.visible(resource_id, 'user:org42', 'chk.read') ORDER BY status DESC, created_at DESC, id DESC LIMIT 20;")
+if echo "$PLAN_T1_COMP" | grep -q "Custom Scan (AmbitSubtreeIndexScan)" && echo "$PLAN_T1_COMP" | grep -q "backward"; then
+    record_pass "Track 1 composite ORDER BY status DESC, created_at DESC, id DESC uses AmbitSubtreeIndexScan (backward) on ascending B-tree mirror"
+else
+    record_fail "Expected Custom Scan (AmbitSubtreeIndexScan) backward, got: $PLAN_T1_COMP"
+fi
+
+expect_sql_val "Track 1 composite DESC Page 1 + Page 2 (keyset cursor) match brute-force ground truth 100%" test_v13_two_tracks postgres \
+    "WITH p1 AS (
+         SELECT id, status, created_at
+         FROM t1.checklists
+         WHERE ambit.visible(resource_id, 'user:org42', 'chk.read')
+         ORDER BY status DESC, created_at DESC, id DESC
+         LIMIT 20
+     ),
+     cur AS (
+         SELECT id, status, created_at FROM p1 ORDER BY status ASC, created_at ASC, id ASC LIMIT 1
+     ),
+     p2 AS (
+         SELECT c.id
+         FROM t1.checklists c, cur
+         WHERE ambit.visible(c.resource_id, 'user:org42', 'chk.read')
+           AND (c.status, c.created_at, c.id) < (cur.status, cur.created_at, cur.id)
+         ORDER BY c.status DESC, c.created_at DESC, c.id DESC
+         LIMIT 20
+     ),
+     gt1 AS (
+         SELECT id FROM t1.checklists
+         WHERE ambit.visible(resource_id || '', 'user:org42', 'chk.read')
+         ORDER BY status DESC, created_at DESC, id DESC
+         LIMIT 20
+     ),
+     gt2 AS (
+         SELECT id FROM t1.checklists
+         WHERE ambit.visible(resource_id || '', 'user:org42', 'chk.read')
+         ORDER BY status DESC, created_at DESC, id DESC
+         OFFSET 20 LIMIT 20
+     )
+     SELECT (SELECT array_agg(id) FROM p1) = (SELECT array_agg(id) FROM gt1)
+        AND (SELECT array_agg(id) FROM p2) = (SELECT array_agg(id) FROM gt2);" "t"
+
+PLAN_T1_EQ=$(run_psql test_v13_two_tracks postgres -c "EXPLAIN (COSTS OFF) SELECT id, created_at FROM t1.checklists WHERE status = 'open' AND ambit.visible(resource_id, 'user:org42', 'chk.read') ORDER BY created_at DESC, id DESC LIMIT 10;")
+if echo "$PLAN_T1_EQ" | grep -q "Custom Scan (AmbitSubtreeIndexScan)"; then
+    record_pass "Track 1 leading equality WHERE status = 'open' ORDER BY created_at DESC, id DESC uses AmbitSubtreeIndexScan"
+else
+    record_fail "Expected Custom Scan (AmbitSubtreeIndexScan) for leading equality query, got: $PLAN_T1_EQ"
+fi
+
+expect_sql_val "Track 1 leading equality Page 1 + Page 2 (expanded OR cursor) match brute-force ground truth 100%" test_v13_two_tracks postgres \
+    "WITH p1 AS (
+         SELECT id, created_at
+         FROM t1.checklists
+         WHERE status = 'open' AND ambit.visible(resource_id, 'user:org42', 'chk.read')
+         ORDER BY created_at DESC, id DESC
+         LIMIT 8
+     ),
+     cur AS (
+         SELECT id, created_at FROM p1 ORDER BY created_at ASC, id ASC LIMIT 1
+     ),
+     p2 AS (
+         SELECT c.id
+         FROM t1.checklists c, cur
+         WHERE c.status = 'open'
+           AND ambit.visible(c.resource_id, 'user:org42', 'chk.read')
+           AND (c.created_at < cur.created_at OR (c.created_at = cur.created_at AND c.id < cur.id))
+         ORDER BY c.created_at DESC, c.id DESC
+         LIMIT 8
+     ),
+     gt1 AS (
+         SELECT id FROM t1.checklists
+         WHERE status = 'open' AND ambit.visible(resource_id || '', 'user:org42', 'chk.read')
+         ORDER BY created_at DESC, id DESC
+         LIMIT 8
+     ),
+     gt2 AS (
+         SELECT id FROM t1.checklists
+         WHERE status = 'open' AND ambit.visible(resource_id || '', 'user:org42', 'chk.read')
+         ORDER BY created_at DESC, id DESC
+         OFFSET 8 LIMIT 8
+     )
+     SELECT (SELECT array_agg(id) FROM p1) = (SELECT array_agg(id) FROM gt1)
+        AND (SELECT array_agg(id) FROM p2) = (SELECT array_agg(id) FROM gt2);" "t"
+
+expect_sql_val "PREPARE/EXECUTE generic cached plan (7 executions) + text[] visible overload work cleanly with AmbitSubtreeIndexScan" test_v13_two_tracks postgres \
+    "PREPARE t1_prep(text, text[], text) AS
+         SELECT array_agg(id) FROM (
+             SELECT id FROM t1.checklists
+             WHERE status = \$1 AND ambit.visible(resource_id, \$2, \$3)
+             ORDER BY created_at DESC, id DESC LIMIT 10
+         ) s;
+     CREATE TEMP TABLE p_w1 AS EXECUTE t1_prep('open', ARRAY['svc:expired', 'user:grp_member'], 'chk.read'); DROP TABLE p_w1;
+     CREATE TEMP TABLE p_w2 AS EXECUTE t1_prep('open', ARRAY['svc:expired', 'user:grp_member'], 'chk.read'); DROP TABLE p_w2;
+     CREATE TEMP TABLE p_w3 AS EXECUTE t1_prep('open', ARRAY['svc:expired', 'user:grp_member'], 'chk.read'); DROP TABLE p_w3;
+     CREATE TEMP TABLE p_w4 AS EXECUTE t1_prep('open', ARRAY['svc:expired', 'user:grp_member'], 'chk.read'); DROP TABLE p_w4;
+     CREATE TEMP TABLE p_w5 AS EXECUTE t1_prep('open', ARRAY['svc:expired', 'user:grp_member'], 'chk.read'); DROP TABLE p_w5;
+     CREATE TEMP TABLE p_w6 AS EXECUTE t1_prep('open', ARRAY['svc:expired', 'user:grp_member'], 'chk.read'); DROP TABLE p_w6;
+     CREATE TEMP TABLE prep_res AS EXECUTE t1_prep('open', ARRAY['svc:expired', 'user:grp_member'], 'chk.read');
+     DEALLOCATE t1_prep;
+     SELECT (SELECT array_agg FROM prep_res) = (
+         SELECT array_agg(id) FROM (
+             SELECT id FROM t1.checklists
+             WHERE status = 'open' AND ambit.visible(resource_id || '', ARRAY['svc:expired', 'user:grp_member'], 'chk.read')
+             ORDER BY created_at DESC, id DESC LIMIT 10
+         ) g
+     );" "t"
+
+expect_sql_ok "Insert mixed-case en_US.utf8 strings + >80-char strings sharing a 70-char prefix, then CREATE INDEX after index_table (EventTrigger)" test_v13_two_tracks postgres \
+    "SELECT ambit.ensure_resource('chk:long_' || g, 'checklist', 'org:42', 'Long ' || g, true) FROM generate_series(1, 11) g;
+     INSERT INTO t1.checklists (id, resource_id, status, title, created_at) VALUES
+         ('chk_mc_1', 'chk:long_1', 'open', 'Alpha',   TIMESTAMPTZ '2026-02-01T00:00:00Z'),
+         ('chk_mc_2', 'chk:long_2', 'open', 'beta',    TIMESTAMPTZ '2026-02-01T00:00:01Z'),
+         ('chk_mc_3', 'chk:long_3', 'open', 'Gamma',   TIMESTAMPTZ '2026-02-01T00:00:02Z'),
+         ('chk_mc_4', 'chk:long_4', 'open', 'alpha',   TIMESTAMPTZ '2026-02-01T00:00:03Z'),
+         ('chk_mc_5', 'chk:long_5', 'open', 'BETA',    TIMESTAMPTZ '2026-02-01T00:00:04Z'),
+         ('chk_lp_3', 'chk:long_6',  'open', repeat('Prefix70_', 8) || 'tail_03_extra_long', TIMESTAMPTZ '2026-02-01T00:00:05Z'),
+         ('chk_lp_1', 'chk:long_7',  'open', repeat('Prefix70_', 8) || 'tail_01_extra_long', TIMESTAMPTZ '2026-02-01T00:00:06Z'),
+         ('chk_lp_6', 'chk:long_8',  'open', repeat('Prefix70_', 8) || 'tail_06_extra_long', TIMESTAMPTZ '2026-02-01T00:00:07Z'),
+         ('chk_lp_2', 'chk:long_9',  'open', repeat('Prefix70_', 8) || 'tail_02_extra_long', TIMESTAMPTZ '2026-02-01T00:00:08Z'),
+         ('chk_lp_5', 'chk:long_10', 'open', repeat('Prefix70_', 8) || 'tail_05_extra_long', TIMESTAMPTZ '2026-02-01T00:00:09Z'),
+         ('chk_lp_4', 'chk:long_11', 'open', repeat('Prefix70_', 8) || 'tail_04_extra_long', TIMESTAMPTZ '2026-02-01T00:00:10Z');
+     CREATE INDEX idx_t1_post_title ON t1.checklists (title, id);
+     ANALYZE t1.checklists;"
+
+PLAN_T1_DDL=$(run_psql test_v13_two_tracks postgres -c "EXPLAIN (COSTS OFF) SELECT id, title FROM t1.checklists WHERE ambit.visible(resource_id, 'user:org42', 'chk.read') ORDER BY title ASC, id ASC LIMIT 70;")
+if echo "$PLAN_T1_DDL" | grep -q "Custom Scan (AmbitSubtreeIndexScan)" && echo "$PLAN_T1_DDL" | grep -q "idx_t1_post_title"; then
+    record_pass "DDL EventTrigger automatically built companion ambit_ckey_ops index for CREATE INDEX idx_t1_post_title"
+else
+    record_fail "Expected AmbitSubtreeIndexScan using idx_t1_post_title after CREATE INDEX, got: $PLAN_T1_DDL"
+fi
+
+expect_sql_val "Mixed-case collation + >80-char 72-byte-prefix strings match Postgres ORDER BY 100% in both ASC and DESC" test_v13_two_tracks postgres \
+    "WITH asc_idx AS (
+         SELECT id FROM t1.checklists
+         WHERE ambit.visible(resource_id, 'user:org42', 'chk.read')
+         ORDER BY title ASC, id ASC LIMIT 100
+     ),
+     asc_gt AS (
+         SELECT id FROM t1.checklists
+         WHERE ambit.visible(resource_id || '', 'user:org42', 'chk.read')
+         ORDER BY title ASC, id ASC LIMIT 100
+     ),
+     desc_idx AS (
+         SELECT id FROM t1.checklists
+         WHERE ambit.visible(resource_id, 'user:org42', 'chk.read')
+         ORDER BY title DESC, id DESC LIMIT 100
+     ),
+     desc_gt AS (
+         SELECT id FROM t1.checklists
+         WHERE ambit.visible(resource_id || '', 'user:org42', 'chk.read')
+         ORDER BY title DESC, id DESC LIMIT 100
+     )
+     SELECT (SELECT array_agg(id) FROM asc_idx) = (SELECT array_agg(id) FROM asc_gt)
+        AND (SELECT array_agg(id) FROM desc_idx) = (SELECT array_agg(id) FROM desc_gt);" "t"
+
+expect_sql_ok "Move chk:1 from org:1 into org:42 via ambit.move_resource" test_v13_two_tracks postgres \
+    "SELECT ambit.move_resource('chk:1', 'org:42');"
+
+expect_sql_val "ambit.move_resource refreshes composite ambit_ckey_ops indexes immediately for moved subtree" test_v13_two_tracks postgres \
+    "WITH idx_q AS (
+         SELECT id FROM t1.checklists
+         WHERE ambit.visible(resource_id, 'user:org42', 'chk.read')
+         ORDER BY title ASC, id ASC LIMIT 100
+     ),
+     gt_q AS (
+         SELECT id FROM t1.checklists
+         WHERE ambit.visible(resource_id || '', 'user:org42', 'chk.read')
+         ORDER BY title ASC, id ASC LIMIT 100
+     )
+     SELECT ('chk_000001' = ANY(SELECT id FROM idx_q))
+        AND ((SELECT array_agg(id) FROM idx_q) = (SELECT array_agg(id) FROM gt_q));" "t"
+
+expect_sql_val "DROP INDEX automatically cleans up companion ambit_ckey_ops index via EventTrigger" test_v13_two_tracks postgres \
+    "DROP INDEX t1.idx_t1_post_title;
+     SELECT count(*)::text FROM ambit_sys.ckey_indexes
+     WHERE table_regclass = 't1.checklists'::regclass
+       AND NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = source_btree_oid);" "0"
+
+# Track 2: protect_table + automatic AmbitSubtreeIndexScan + create_principal_login / revoke_principal_login
+expect_sql_ok "Create Track 2 protected table t2.checklists with normal CREATE INDEX" test_v13_two_tracks postgres \
+    "CREATE TABLE t2.checklists (
+         id          text PRIMARY KEY,
+         resource_id text NOT NULL UNIQUE REFERENCES ambit.resources(id),
+         status      text NOT NULL,
+         created_at  timestamptz NOT NULL
+     );
+     CREATE INDEX idx_t2_chk_created ON t2.checklists (created_at, id);
+     INSERT INTO t2.checklists (id, resource_id, status, created_at)
+     SELECT id, resource_id, status, created_at FROM t1.checklists;
+     SELECT ambit.protect_table('t2.checklists'::regclass, 'checklist', 'chk.read', 'chk.write', 'chk.write', 'chk.write');
+     ANALYZE t2.checklists;"
+
+LOGIN_INFO=$(run_psql test_v13_two_tracks postgres -tAc "SELECT pg_role || '|' || length(password)::text || '|' || principal_id || '|' || coalesce(scope_resource_id, '') FROM ambit.create_principal_login('user:org42', NULL, 'org:42', true);")
+LOGIN_ROLE=$(echo "$LOGIN_INFO" | cut -d'|' -f1)
+LOGIN_PWLEN=$(echo "$LOGIN_INFO" | cut -d'|' -f2)
+LOGIN_PRINC=$(echo "$LOGIN_INFO" | cut -d'|' -f3)
+LOGIN_SCOPE=$(echo "$LOGIN_INFO" | cut -d'|' -f4)
+
+if [[ "$LOGIN_ROLE" == ambit_p_* ]] && [ "${#LOGIN_ROLE}" -le 60 ] && [ "$LOGIN_PWLEN" -ge 32 ] && [ "$LOGIN_PRINC" = "user:org42" ] && [ "$LOGIN_SCOPE" = "org:42" ]; then
+    record_pass "create_principal_login created deterministic direct login $LOGIN_ROLE (pwd len $LOGIN_PWLEN, scope org:42, read_only=true)"
+else
+    record_fail "Unexpected create_principal_login output: $LOGIN_INFO"
+fi
+
+PLAN_T2_PLAIN=$(run_psql test_v13_two_tracks "$LOGIN_ROLE" -c "EXPLAIN (COSTS OFF) SELECT id, created_at FROM t2.checklists ORDER BY created_at DESC, id DESC LIMIT 20;")
+if echo "$PLAN_T2_PLAIN" | grep -q "Custom Scan (AmbitSubtreeIndexScan)"; then
+    record_pass "Track 2 plain SQL SELECT ... ORDER BY created_at DESC, id DESC LIMIT 20 uses AmbitSubtreeIndexScan automatically"
+else
+    record_fail "Expected AmbitSubtreeIndexScan for Track 2 plain SQL ORDER BY, got: $PLAN_T2_PLAIN"
+fi
+
+expect_sql_ok "Grant user:org42 editor on org:2 (outside org:42 login scope ceiling)" test_v13_two_tracks postgres \
+    "SELECT ambit.grant_role('user:org42', 'editor', 'org:2');"
+
+expect_sql_val "Track 2 scoped login enforces org:42 scope ceiling and exact DESC sort order" test_v13_two_tracks "$LOGIN_ROLE" \
+    "WITH idx_p1 AS (
+         SELECT id FROM t2.checklists ORDER BY created_at DESC, id DESC LIMIT 20
+     ),
+     gt_p1 AS (
+         SELECT id FROM t2.checklists ORDER BY (created_at + interval '0 seconds') DESC, id DESC LIMIT 20
+     )
+     SELECT (SELECT count(*) = 62 FROM t2.checklists)
+        AND (NOT EXISTS (SELECT 1 FROM t2.checklists WHERE resource_id = 'chk:55'))
+        AND ((SELECT array_agg(id) FROM idx_p1) = (SELECT array_agg(id) FROM gt_p1));" "t"
+
+expect_sql_ok "Add user:org42 to grp:org42_ops for my_grants / my_groups verification" test_v13_two_tracks postgres \
+    "SELECT ambit.add_group_member('grp:org42_ops', 'user:org42');"
+
+expect_sql_val "my_grants() and my_groups() return caller's grants and active groups" test_v13_two_tracks "$LOGIN_ROLE" \
+    "SELECT ('grp:org42_ops' = ANY(SELECT group_id FROM ambit.my_groups()))
+        AND EXISTS (SELECT 1 FROM ambit.my_grants() WHERE subject_id = 'user:org42' AND resource_id = 'org:42')
+        AND EXISTS (SELECT 1 FROM ambit.my_grants() WHERE subject_id = 'grp:org42_ops' AND resource_id = 'org:42')
+        AND ambit.allows('user:org42', 'chk.read', 'chk:2055');" "t"
+
+expect_sql_err "Read-only direct login rejects INSERT on protected table (42501)" test_v13_two_tracks "$LOGIN_ROLE" \
+    "INSERT INTO t2.checklists (id, resource_id, status, created_at) VALUES ('chk_ro_bad', 'chk:2055', 'open', now());" "42501"
+expect_sql_err "Read-only direct login rejects UPDATE on protected table (42501)" test_v13_two_tracks "$LOGIN_ROLE" \
+    "UPDATE t2.checklists SET status = 'closed' WHERE id = 'chk_002055';" "42501"
+expect_sql_err "Direct login rejects Track 1 mutator ambit.grant_role (42501)" test_v13_two_tracks "$LOGIN_ROLE" \
+    "SELECT ambit.grant_role('user:org42', 'editor', 'root');" "42501"
+expect_sql_err "Direct login rejects probing another principal via ambit.visible (42501)" test_v13_two_tracks "$LOGIN_ROLE" \
+    "SELECT ambit.visible('chk:2055', 'svc:active', 'chk.read');" "42501"
+expect_sql_err "Direct login rejects probing another principal via ambit.allows (42501)" test_v13_two_tracks "$LOGIN_ROLE" \
+    "SELECT ambit.allows('svc:active', 'chk.read', 'chk:2055');" "42501"
+
+expect_sql_val "revoke_principal_login revokes privileges, deletes db_roles entry, and drops PG role cleanly" test_v13_two_tracks postgres \
+    "CREATE TEMP TABLE rev_res AS SELECT ambit.revoke_principal_login('user:org42') AS cnt;
+     SELECT (SELECT cnt = 1 FROM rev_res)
+        AND NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$LOGIN_ROLE')
+        AND NOT EXISTS (SELECT 1 FROM ambit.db_roles WHERE pg_role = '$LOGIN_ROLE');" "t"
+
+expect_sql_ok "Track 1 index_table with owns_resource=true auto-manages owned resources on INSERT and DELETE" test_v13_two_tracks postgres \
+    "CREATE TABLE t1.owned_sections (
+         id          text PRIMARY KEY,
+         org_res_id  text NOT NULL,
+         resource_id text REFERENCES ambit.resources(id),
+         title       text NOT NULL
+     );
+     CREATE INDEX idx_t1_sec_title ON t1.owned_sections (title, id);
+     SELECT ambit.index_table('t1.owned_sections'::regclass, 'resource_id', 'section', true, 'org_res_id', NULL, NULL);
+     INSERT INTO t1.owned_sections (id, org_res_id, title) VALUES ('sec_1', 'org:42', 'Kitchen');"
+
+expect_sql_val "Track 1 owns_resource INSERT auto-created child resource under org:42 and DELETE cleans it up" test_v13_two_tracks postgres \
+    "CREATE TEMP TABLE sec_r AS SELECT resource_id FROM t1.owned_sections WHERE id = 'sec_1';
+     CREATE TEMP TABLE sec_vis AS SELECT ambit.visible((SELECT resource_id FROM sec_r), 'user:org42', 'chk.read') AS ok;
+     DELETE FROM t1.owned_sections WHERE id = 'sec_1';
+     SELECT (SELECT resource_id IS NOT NULL FROM sec_r)
+        AND (SELECT ok FROM sec_vis)
+        AND NOT EXISTS (SELECT 1 FROM ambit.resources WHERE id = (SELECT resource_id FROM sec_r));" "t"
 
 if [ "$ONLY_TEST5" != "1" ] && [ "${AMBIT_SKIP_POSTGREST:-0}" != "1" ]; then
     if AMBIT_IMAGE="$IMAGE" bash "$TESTS_DIR/06_postgrest_integration.sh"; then
