@@ -135,6 +135,8 @@ ambit_xact_callback(XactEvent event, void *arg)
             ambit_principal_xact_reset();
             ambit_intervals_xact_reset();
             ambit_policy_xact_reset();
+            ambit_gist_xact_reset();
+            ambit_planner_xact_reset();
             ambit_reset_update_stack();
             break;
         default:
@@ -672,4 +674,6 @@ _PG_init(void)
 
     prev_ExecutorEnd = ExecutorEnd_hook;
     ExecutorEnd_hook = ambit_ExecutorEnd;
+
+    ambit_planner_init();
 }

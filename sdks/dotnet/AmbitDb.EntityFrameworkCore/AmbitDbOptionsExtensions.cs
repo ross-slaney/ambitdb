@@ -18,6 +18,36 @@ internal sealed class DelegateAmbitPrincipalProvider(Func<IServiceProvider, stri
 
 public static class AmbitDbOptionsExtensions
 {
+    /// <summary>
+    /// Configures AmbitDB in Track 1 stateless backend mode (zero <c>ambit.set_principal</c> overhead on normal
+    /// pooled connections, automatic <see cref="AmbitDbFunctions"/> LINQ translation, and same-transaction
+    /// flushing of staged catalog operations during <c>SaveChanges</c> / <c>SaveChangesAsync</c>).
+    /// Also honors ambient <see cref="AmbitPrincipalScope"/> overrides if explicitly entered.
+    /// </summary>
+    public static DbContextOptionsBuilder UseAmbitDb(
+        this DbContextOptionsBuilder optionsBuilder,
+        Action<AmbitDbOptions>? configure = null)
+    {
+        ArgumentNullException.ThrowIfNull(optionsBuilder);
+
+        var options = new AmbitDbOptions();
+        configure?.Invoke(options);
+
+        return ConfigureAmbitInterceptors(optionsBuilder, getPrincipalId: null, options);
+    }
+
+    /// <summary>
+    /// Configures AmbitDB in Track 1 stateless backend mode on <typeparamref name="TContext"/>.
+    /// </summary>
+    public static DbContextOptionsBuilder<TContext> UseAmbitDb<TContext>(
+        this DbContextOptionsBuilder<TContext> optionsBuilder,
+        Action<AmbitDbOptions>? configure = null)
+        where TContext : DbContext
+    {
+        ((DbContextOptionsBuilder)optionsBuilder).UseAmbitDb(configure);
+        return optionsBuilder;
+    }
+
     public static DbContextOptionsBuilder UseAmbitDb(
         this DbContextOptionsBuilder optionsBuilder,
         Func<string?> getPrincipalId)
@@ -120,14 +150,18 @@ public static class AmbitDbOptionsExtensions
 
     private static DbContextOptionsBuilder ConfigureAmbitInterceptors(
         DbContextOptionsBuilder optionsBuilder,
-        Func<string?> getPrincipalId,
+        Func<string?>? getPrincipalId,
         AmbitDbOptions options)
     {
         if (options.DisableConnectionResetOnClose)
             NormalizeNpgsqlConnectionString(optionsBuilder);
 
+        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder)
+            .AddOrUpdateExtension(AmbitDbFunctionsOptionsExtension.Instance);
+
         var binder = new AmbitPrincipalBinder(getPrincipalId, options);
         return optionsBuilder.AddInterceptors(
+            AmbitSaveChangesInterceptor.Instance,
             new AmbitDbCommandInterceptor(binder),
             new AmbitDbTransactionInterceptor(binder));
     }

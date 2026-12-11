@@ -45,7 +45,44 @@ typedef struct AmbitRoleInfo
     bool          has_principal_id;
     char          allowed_scope[AMBIT_MAX_PRINCIPAL_LEN];
     bool          has_allowed_scope;
+    bool          read_only;
 } AmbitRoleInfo;
+
+/* SplitMix64 Ancestor Bloom Filter (4,096 bits, k = 3) shared by GiST & Planner */
+static inline uint64
+ambit_splitmix64(uint64 x)
+{
+    x += UINT64_C(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static inline void
+ambit_bloom_add(uint64 *bloom, uint64 tin)
+{
+    uint64 h  = ambit_splitmix64(tin);
+    uint32 b0 = (uint32) (h & (AMBIT_BLOOM_BITS - 1));
+    uint32 b1 = (uint32) ((h >> 12) & (AMBIT_BLOOM_BITS - 1));
+    uint32 b2 = (uint32) ((h >> 24) & (AMBIT_BLOOM_BITS - 1));
+
+    bloom[b0 >> 6] |= (UINT64_C(1) << (b0 & 63));
+    bloom[b1 >> 6] |= (UINT64_C(1) << (b1 & 63));
+    bloom[b2 >> 6] |= (UINT64_C(1) << (b2 & 63));
+}
+
+static inline bool
+ambit_bloom_test(const uint64 *bloom, uint64 tin)
+{
+    uint64 h  = ambit_splitmix64(tin);
+    uint32 b0 = (uint32) (h & (AMBIT_BLOOM_BITS - 1));
+    uint32 b1 = (uint32) ((h >> 12) & (AMBIT_BLOOM_BITS - 1));
+    uint32 b2 = (uint32) ((h >> 24) & (AMBIT_BLOOM_BITS - 1));
+
+    return ((bloom[b0 >> 6] & (UINT64_C(1) << (b0 & 63))) != 0) &&
+           ((bloom[b1 >> 6] & (UINT64_C(1) << (b1 & 63))) != 0) &&
+           ((bloom[b2 >> 6] & (UINT64_C(1) << (b2 & 63))) != 0);
+}
 
 /* Sorted disjoint inclusive Euler interval [lo, hi] */
 typedef struct AmbitInterval
@@ -104,11 +141,63 @@ typedef struct AmbitKeyInternal
     uint64 bloom[AMBIT_BLOOM_WORDS];
 } AmbitKeyInternal;
 
+/* Fixed 16-byte bounding box for lightweight bigint _ambit_tin GiST index */
+typedef struct AmbitTinBox
+{
+    int64 min_tin;
+    int64 max_tin;
+} AmbitTinBox;
+
+/* Composite 64-byte memcmp-ordered Subtree-Aware Sort+Bloom GiST key (ambit_ckey) */
+#define AMBIT_CKEY_SORT_BYTES      64
+#define AMBIT_CKEY_MAX_COLS        16
+
+#define AMBIT_CKEY_LEAF            0x01
+#define AMBIT_CKEY_INTERNAL        0x02
+#define AMBIT_CKEY_ANC_TRUNCATED   0x04
+#define AMBIT_CKEY_SORT_TRUNCATED  0x08
+
+typedef struct AmbitCKeyHeader
+{
+    int32  vl_len_;
+    uint8  flags;
+    uint8  meta;
+    uint8  sort_len;
+    uint8  reserved;
+} AmbitCKeyHeader;
+
+typedef struct AmbitCKeyLeaf
+{
+    int32  vl_len_;
+    uint8  flags;        /* AMBIT_CKEY_LEAF [| AMBIT_CKEY_ANC_TRUNCATED | AMBIT_CKEY_SORT_TRUNCATED] */
+    uint8  n_anc;        /* 1..AMBIT_MAX_ANCESTORS */
+    uint8  sort_len;     /* 0..AMBIT_CKEY_SORT_BYTES */
+    uint8  reserved;
+    uint8  sort_bytes[AMBIT_CKEY_SORT_BYTES];
+    uint64 tin;
+    uint64 anc_tins[FLEXIBLE_ARRAY_MEMBER];
+} AmbitCKeyLeaf;
+
+typedef struct AmbitCKeyInternal
+{
+    int32  vl_len_;
+    uint8  flags;           /* AMBIT_CKEY_INTERNAL [| AMBIT_CKEY_SORT_TRUNCATED] */
+    uint8  bloom_saturated; /* 1 if saturated or ancestor list truncated */
+    uint8  reserved1;
+    uint8  reserved2;
+    uint8  min_sort[AMBIT_CKEY_SORT_BYTES];
+    uint8  max_sort[AMBIT_CKEY_SORT_BYTES];
+    uint64 min_tin;
+    uint64 max_tin;
+    uint64 bloom[AMBIT_BLOOM_WORDS];
+} AmbitCKeyInternal;
+
 /* Query flags */
-#define AMBIT_QFLAG_IS_ADMIN    0x01
-#define AMBIT_QFLAG_HAS_CURSOR  0x02
-#define AMBIT_QFLAG_DESCENDING  0x04
-#define AMBIT_QFLAG_USE_BLOOM   0x08
+#define AMBIT_QFLAG_IS_ADMIN         0x01
+#define AMBIT_QFLAG_HAS_CURSOR       0x02
+#define AMBIT_QFLAG_DESCENDING       0x04
+#define AMBIT_QFLAG_USE_BLOOM        0x08
+#define AMBIT_QFLAG_CURSOR_INCLUSIVE 0x10
 
 typedef struct AmbitQuery
 {
@@ -221,8 +310,12 @@ extern void ambit_push_action(const char *action_key,
 extern void ambit_pop_action(void);
 extern bool ambit_is_refreshing_keys(void);
 extern void ambit_set_refreshing_keys(bool val);
+extern bool ambit_is_in_index_sync(void);
+extern void ambit_set_in_index_sync(bool val);
 extern bool ambit_is_in_tree_maintenance(void);
 extern void ambit_set_in_tree_maintenance(bool val);
+extern const char *ambit_get_reparenting_res_id(void);
+extern void ambit_set_reparenting_res_id(const char *res_id);
 
 /* ambit_intervals.c */
 extern void ambit_intervals_xact_reset(void);
@@ -231,12 +324,20 @@ extern void ambit_compute_auth_set(const char *principal_id,
                                    const char *allowed_scope,
                                    const char *permission_id,
                                    AmbitAuthSet *out_set);
+extern void ambit_compute_auth_set_ext(const char *principal_id,
+                                       bool is_admin,
+                                       const char *allowed_scope,
+                                       const char *permission_id,
+                                       const char *target_type_hint,
+                                       AmbitAuthSet *out_set);
 extern bool ambit_tin_in_intervals(uint64 tin, const AmbitInterval *ivs, uint32 n);
 extern bool ambit_range_overlaps_intervals(uint64 lo, uint64 hi,
                                            const AmbitInterval *ivs, uint32 n);
 extern bool ambit_can_c(const char *principal_id, bool is_admin,
                         const char *allowed_scope,
                         const char *permission_id, const char *resource_id);
+extern bool ambit_get_last_created_tin(const char *res_id, uint64 *out_tin);
+extern bool ambit_lookup_resource_tin(const char *res_id, uint64 *out_tin);
 extern int ambit_get_resource_ancestors(const char *resource_id,
                                         uint64 *out_tin,
                                         uint64 *out_anc_tins,
@@ -251,5 +352,33 @@ extern void ambit_refresh_all_sort_indexes(void);
 
 /* ambit_policy.c */
 extern void ambit_policy_xact_reset(void);
+
+/* ambit_gist.c */
+extern void ambit_gist_xact_reset(void);
+extern bool ambit_is_supported_ckey_type(Oid typid);
+extern void ambit_encode_single_col_sort(Datum val,
+                                         bool isnull,
+                                         Oid typid,
+                                         Oid collid,
+                                         bool is_desc,
+                                         bool nulls_first,
+                                         uint8 *buf,
+                                         int *io_pos,
+                                         bool *io_truncated,
+                                         bool *out_nondeterministic);
+extern void ambit_encode_tuple_ckey_sort(TupleDesc tupdesc,
+                                         HeapTuple tuple,
+                                         int n_cols,
+                                         const int16 *col_attnums,
+                                         const Oid *col_collations,
+                                         const bool *col_descs,
+                                         const bool *col_nulls_first,
+                                         uint8 out_bytes[AMBIT_CKEY_SORT_BYTES],
+                                         uint8 *out_len,
+                                         bool *out_truncated);
+
+/* ambit_planner.c */
+extern void ambit_planner_init(void);
+extern void ambit_planner_xact_reset(void);
 
 #endif /* AMBIT_H */

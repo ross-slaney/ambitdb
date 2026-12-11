@@ -1,6 +1,6 @@
 services:
   db:
-    image: ${AMBITDB_IMAGE:-ghcr.io/ross-slaney/ambitdb:latest}
+    image: ${AMBIT_IMAGE:-ghcr.io/ross-slaney/ambitdb:0.6.0}
     environment:
       POSTGRES_DB: ambit_demo
       # Local demo only: avoids committing credentials. Use SCRAM-SHA-256 and TLS in production.
@@ -22,7 +22,7 @@ services:
       db:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql://app_api@db:5432/ambit_demo
+      DATABASE_URL: postgresql://postgres@db:5432/ambit_demo
       CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
       AMBIT_DEBUG_SQL: "1"
     ports:

@@ -17,9 +17,9 @@ export const DEMO_PERSONAS: Persona[] = [
   {
     id: "user:maya",
     name: "Maya",
-    roleLabel: "Team Member",
-    orgLabel: "Acme · Launch",
-    summary: "Assigned to Launch only. Can complete tasks (task.complete), cannot rename them (403 / 42501)."
+    roleLabel: "Squad Member (Group)",
+    orgLabel: "grp:acme-launch-squad",
+    summary: "Inherits Launch access via squad group in C. Can complete tasks (200), cannot rename them (403)."
   },
   {
     id: "user:sam",
@@ -40,6 +40,7 @@ export const DEMO_PERSONAS: Persona[] = [
 export interface Project {
   id: string;
   org_id: string;
+  resource_id?: string;
   name: string;
   description: string;
   created_at: string;
@@ -48,6 +49,7 @@ export interface Project {
 export interface Task {
   id: string;
   project_id: string;
+  resource_id?: string | null;
   title: string;
   status: "open" | "completed";
   completed_at: string | null;
@@ -124,7 +126,7 @@ async function request<T>(
     path,
     status: response.status,
     principal: response.headers.get("X-Ambit-Principal") ?? personaId,
-    txMode: response.headers.get("X-Ambit-Tx") ?? (method === "GET" ? "BEGIN READ ONLY" : "BEGIN"),
+    txMode: response.headers.get("X-Ambit-Tx") ?? "STATELESS (AUTOCOMMIT)",
     sql:
       response.headers.get("X-Ambit-SQL") ??
       (detail && typeof detail === "object" && "sql" in detail && typeof detail.sql === "string"

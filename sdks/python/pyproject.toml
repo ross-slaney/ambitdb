@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ambitdb"
+version = "0.6.0"
+description = "Thin Python client for AmbitDB (pg_ambit 1.3+): Track 1 stateless authorization & ~1 ms keyset pagination and Track 2 per-principal logins & scoped psycopg v3 transactions."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Ross Slaney" }
+]
+keywords = ["ambitdb", "postgresql", "psycopg", "authorization", "fga", "rbac", "rebac", "rls"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+psycopg = ["psycopg>=3.1", "psycopg-pool>=3.1"]
+
+[project.urls]
+Homepage = "https://github.com/ross-slaney/ambitdb"
+Repository = "https://github.com/ross-slaney/ambitdb"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ambitdb*"]
+
+[tool.setuptools.package-data]
+ambitdb = ["py.typed"]

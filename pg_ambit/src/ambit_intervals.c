@@ -4,24 +4,35 @@
  */
 #include "ambit.h"
 
+#include "access/genam.h"
+#include "access/htup_details.h"
+#include "access/stratnum.h"
+#include "access/table.h"
 #include "catalog/pg_type.h"
 #include "commands/trigger.h"
 #include "utils/array.h"
+#include "utils/datum.h"
+#include "utils/fmgroids.h"
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/relcache.h"
+#include "utils/snapmgr.h"
 
 PG_FUNCTION_INFO_V1(ambit_create_resource);
 PG_FUNCTION_INFO_V1(ambit_rebuild_euler_tree);
 PG_FUNCTION_INFO_V1(ambit_can);
 PG_FUNCTION_INFO_V1(ambit_can_self);
 PG_FUNCTION_INFO_V1(ambit_accessible);
+PG_FUNCTION_INFO_V1(ambit_visible);
+PG_FUNCTION_INFO_V1(ambit_visible_any);
+PG_FUNCTION_INFO_V1(ambit_allows);
 PG_FUNCTION_INFO_V1(ambit_resources_trigger);
 
 /* ============================================================================
- * Per-transaction AuthSet cache (keyed by xid, cid, principal, scope, perm)
+ * Per-transaction AuthSet cache (keyed by xid, cid, principal, scope, perm, target_type)
  * ============================================================================ */
-#define AMBIT_AUTH_CACHE_SLOTS 16
+#define AMBIT_AUTH_CACHE_SLOTS 64
 
 typedef struct AmbitAuthCacheEntry
 {
@@ -32,6 +43,7 @@ typedef struct AmbitAuthCacheEntry
     char           principal_id[AMBIT_MAX_PRINCIPAL_LEN];
     char           allowed_scope[AMBIT_MAX_PRINCIPAL_LEN];
     char           permission_id[AMBIT_MAX_PRINCIPAL_LEN];
+    char           target_type_hint[AMBIT_MAX_PRINCIPAL_LEN];
     uint32         n_intervals;
     uint32         n_scopes;
     AmbitInterval *intervals;
@@ -46,10 +58,10 @@ static int                 g_auth_cache_next = 0;
  * ============================================================================ */
 #define AMBIT_LOCK_NS_PARENT      1634558569
 #define AMBIT_LOCK_NS_TREE        1634558570
-#define AMBIT_ANC_CACHE_SLOTS     32
+#define AMBIT_ANC_CACHE_SLOTS     64
 #define AMBIT_GAP_CACHE_SLOTS     16
 #define AMBIT_TYPE_CACHE_SLOTS    16
-#define AMBIT_RES_TIN_CACHE_SLOTS 32
+#define AMBIT_RES_TIN_CACHE_SLOTS 256
 
 typedef struct AmbitAncCacheEntry
 {
@@ -331,9 +343,22 @@ ambit_compute_auth_set(const char *principal_id,
                        const char *permission_id,
                        AmbitAuthSet *out_set)
 {
+    ambit_compute_auth_set_ext(principal_id, is_admin, allowed_scope,
+                               permission_id, NULL, out_set);
+}
+
+void
+ambit_compute_auth_set_ext(const char *principal_id,
+                           bool is_admin,
+                           const char *allowed_scope,
+                           const char *permission_id,
+                           const char *target_type_hint,
+                           AmbitAuthSet *out_set)
+{
     TransactionId cur_xid = GetTopTransactionIdIfAny();
     CommandId     cur_cid = GetCurrentCommandId(false);
     const char   *scope_key = (allowed_scope != NULL) ? allowed_scope : "";
+    const char   *hint_key = (target_type_hint != NULL) ? target_type_hint : "";
     int           i;
     AmbitSysCtx   sys_ctx;
     AmbitInterval *final_ivs = NULL;
@@ -355,6 +380,17 @@ ambit_compute_auth_set(const char *principal_id,
         return;
     }
 
+    if (principal_id == NULL || principal_id[0] == '\0' ||
+        permission_id == NULL || permission_id[0] == '\0')
+    {
+        out_set->is_admin = false;
+        out_set->n_intervals = 0;
+        out_set->n_scopes = 0;
+        out_set->intervals = NULL;
+        out_set->scope_tins = NULL;
+        return;
+    }
+
     /* Check per-command cache */
     for (i = 0; i < AMBIT_AUTH_CACHE_SLOTS; i++)
     {
@@ -365,7 +401,8 @@ ambit_compute_auth_set(const char *principal_id,
             !e->is_admin &&
             strcmp(e->principal_id, principal_id) == 0 &&
             strcmp(e->allowed_scope, scope_key) == 0 &&
-            strcmp(e->permission_id, permission_id) == 0)
+            strcmp(e->permission_id, permission_id) == 0 &&
+            strcmp(e->target_type_hint, hint_key) == 0)
         {
             out_set->is_admin = false;
             out_set->n_intervals = e->n_intervals;
@@ -458,38 +495,40 @@ ambit_compute_auth_set(const char *principal_id,
             bool  eff_isnull = true;
             Datum eff_arr = (Datum) 0;
 
+            Oid   ambit_nsp = get_namespace_oid("ambit", true);
+            Oid   princ_relid = OidIsValid(ambit_nsp) ? get_relname_relid("principals", ambit_nsp) : InvalidOid;
+            bool  has_expires_col = (OidIsValid(princ_relid) && get_attnum(princ_relid, "expires_at") != InvalidAttrNumber);
+
             /* Resolve target resource_type for permission_id (for exact ancestor-only Bloom probes) */
-            ret = SPI_execute_with_args(
-                "SELECT p.resource_type, "
-                "       CASE WHEN p.resource_type IS NULL THEN false "
-                "            ELSE NOT EXISTS (SELECT 1 FROM ambit.resource_types child "
-                "                             WHERE p.resource_type = ANY(child.allowed_parents)) END "
-                "FROM ambit.permissions p WHERE p.id = $1",
-                1, ptypes, pvals, pnulls, true, 1);
-            if (ret == SPI_OK_SELECT && SPI_processed == 1)
+            if (hint_key[0] != '\0')
             {
-                bool  isnull;
-                Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
-                if (!isnull)
+                Oid   htypes[1] = {TEXTOID};
+                Datum hvals[1] = {CStringGetTextDatum(hint_key)};
+                char  hnulls[1] = {' '};
+
+                strlcpy(target_type, hint_key, sizeof(target_type));
+                has_target_type = true;
+
+                ret = SPI_execute_with_args(
+                    "SELECT NOT EXISTS (SELECT 1 FROM ambit.resource_types child "
+                    "                   WHERE $1 = ANY(child.allowed_parents))",
+                    1, htypes, hvals, hnulls, true, 1);
+                if (ret == SPI_OK_SELECT && SPI_processed == 1)
                 {
-                    char *s = TextDatumGetCString(d);
-                    strlcpy(target_type, s, sizeof(target_type));
-                    pfree(s);
-                    has_target_type = (target_type[0] != '\0');
+                    bool isnull;
                     target_is_leaf_type = DatumGetBool(
-                        SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull));
+                        SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
                 }
             }
-
-            if (!has_target_type)
+            else
             {
                 ret = SPI_execute_with_args(
-                    "SELECT tp.resource_type, "
-                    "       NOT EXISTS (SELECT 1 FROM ambit.resource_types child "
-                    "                   WHERE tp.resource_type = ANY(child.allowed_parents)) "
-                    "FROM (SELECT DISTINCT resource_type FROM ambit.table_policies "
-                    "      WHERE select_permission = $1) tp",
-                    1, ptypes, pvals, pnulls, true, 2);
+                    "SELECT p.resource_type, "
+                    "       CASE WHEN p.resource_type IS NULL THEN false "
+                    "            ELSE NOT EXISTS (SELECT 1 FROM ambit.resource_types child "
+                    "                             WHERE p.resource_type = ANY(child.allowed_parents)) END "
+                    "FROM ambit.permissions p WHERE p.id = $1",
+                    1, ptypes, pvals, pnulls, true, 1);
                 if (ret == SPI_OK_SELECT && SPI_processed == 1)
                 {
                     bool  isnull;
@@ -504,20 +543,65 @@ ambit_compute_auth_set(const char *principal_id,
                             SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull));
                     }
                 }
+
+                if (!has_target_type)
+                {
+                    ret = SPI_execute_with_args(
+                        "SELECT tp.resource_type, "
+                        "       NOT EXISTS (SELECT 1 FROM ambit.resource_types child "
+                        "                   WHERE tp.resource_type = ANY(child.allowed_parents)) "
+                        "FROM (SELECT DISTINCT resource_type FROM ambit.table_policies "
+                        "      WHERE select_permission = $1) tp",
+                        1, ptypes, pvals, pnulls, true, 2);
+                    if (ret == SPI_OK_SELECT && SPI_processed == 1)
+                    {
+                        bool  isnull;
+                        Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+                        if (!isnull)
+                        {
+                            char *s = TextDatumGetCString(d);
+                            strlcpy(target_type, s, sizeof(target_type));
+                            pfree(s);
+                            has_target_type = (target_type[0] != '\0');
+                            target_is_leaf_type = DatumGetBool(
+                                SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull));
+                        }
+                    }
+                }
             }
 
-            /* Step 1: materialize active subject + group array so planner has exact cardinality */
-            ret = SPI_execute_with_args(
-                "WITH RECURSIVE eff_subjects(id) AS ("
-                "  SELECT p.id FROM ambit.principals p WHERE p.id = $1 AND p.is_active "
-                "  UNION "
-                "  SELECT gm.group_id "
-                "  FROM ambit.group_members gm "
-                "  JOIN eff_subjects es ON es.id = gm.member_id "
-                "  JOIN ambit.principals gp ON gp.id = gm.group_id AND gp.is_active"
-                ") "
-                "SELECT pg_catalog.array_agg(id) FROM eff_subjects",
-                1, etypes, evals, enulls, false, 1);
+            /* Step 1: materialize active non-expired subject + group array */
+            if (has_expires_col)
+            {
+                ret = SPI_execute_with_args(
+                    "WITH RECURSIVE eff_subjects(id) AS ("
+                    "  SELECT p.id FROM ambit.principals p "
+                    "  WHERE p.id = $1 AND p.is_active "
+                    "    AND (p.expires_at IS NULL OR p.expires_at > pg_catalog.now()) "
+                    "  UNION "
+                    "  SELECT gm.group_id "
+                    "  FROM ambit.group_members gm "
+                    "  JOIN eff_subjects es ON es.id = gm.member_id "
+                    "  JOIN ambit.principals gp ON gp.id = gm.group_id AND gp.is_active "
+                    "    AND (gp.expires_at IS NULL OR gp.expires_at > pg_catalog.now())"
+                    ") "
+                    "SELECT pg_catalog.array_agg(id) FROM eff_subjects",
+                    1, etypes, evals, enulls, false, 1);
+            }
+            else
+            {
+                ret = SPI_execute_with_args(
+                    "WITH RECURSIVE eff_subjects(id) AS ("
+                    "  SELECT p.id FROM ambit.principals p WHERE p.id = $1 AND p.is_active "
+                    "  UNION "
+                    "  SELECT gm.group_id "
+                    "  FROM ambit.group_members gm "
+                    "  JOIN eff_subjects es ON es.id = gm.member_id "
+                    "  JOIN ambit.principals gp ON gp.id = gm.group_id AND gp.is_active"
+                    ") "
+                    "SELECT pg_catalog.array_agg(id) FROM eff_subjects",
+                    1, etypes, evals, enulls, false, 1);
+            }
 
             if (ret != SPI_OK_SELECT)
                 elog(ERROR, "ambit: failed to resolve effective subjects");
@@ -723,6 +807,7 @@ ambit_compute_auth_set(const char *principal_id,
         strlcpy(slot->principal_id, principal_id, sizeof(slot->principal_id));
         strlcpy(slot->allowed_scope, scope_key, sizeof(slot->allowed_scope));
         strlcpy(slot->permission_id, permission_id, sizeof(slot->permission_id));
+        strlcpy(slot->target_type_hint, hint_key, sizeof(slot->target_type_hint));
         slot->n_intervals = n_final;
         slot->n_scopes = n_scopes;
         slot->intervals = final_ivs;
@@ -737,6 +822,169 @@ ambit_compute_auth_set(const char *principal_id,
 }
 
 /* ============================================================================
+ * Fast Resource tin Lookup Helpers (for automatic _ambit_tin RLS column)
+ * ============================================================================ */
+bool
+ambit_get_last_created_tin(const char *res_id, uint64 *out_tin)
+{
+    TransactionId cur_xid = GetTopTransactionIdIfAny();
+
+    if (res_id == NULL || out_tin == NULL)
+        return false;
+
+    if (g_last_created.valid && g_last_created.xid == cur_xid &&
+        strcmp(g_last_created.res_id, res_id) == 0)
+    {
+        *out_tin = g_last_created.tin;
+        return true;
+    }
+    return false;
+}
+
+bool
+ambit_lookup_resource_tin(const char *res_id, uint64 *out_tin)
+{
+    TransactionId cur_xid = GetTopTransactionIdIfAny();
+    CommandId     cur_cid = GetCurrentCommandId(false);
+    AmbitSysCtx   sys_ctx;
+    bool          found = false;
+    uint64        res_tin = 0;
+    int           i;
+
+    if (res_id == NULL || res_id[0] == '\0' || out_tin == NULL)
+        return false;
+
+    if (ambit_get_last_created_tin(res_id, out_tin))
+        return true;
+
+    for (i = 0; i < AMBIT_RES_TIN_CACHE_SLOTS; i++)
+    {
+        AmbitResTinCacheEntry *e = &g_res_tin_cache[i];
+        if (e->valid && e->xid == cur_xid && e->cid == cur_cid &&
+            strcmp(e->resource_id, res_id) == 0)
+        {
+            if (e->found)
+            {
+                *out_tin = e->tin;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    {
+        bool used_fast_path = false;
+        Oid  ambit_nsp = get_namespace_oid("ambit", true);
+        Oid  res_relid = OidIsValid(ambit_nsp) ? get_relname_relid("resources", ambit_nsp) : InvalidOid;
+
+        if (OidIsValid(res_relid) && ActiveSnapshotSet())
+        {
+            Relation   res_rel = table_open(res_relid, AccessShareLock);
+            Oid        pk_oid = RelationGetPrimaryKeyIndex(res_rel);
+            AttrNumber id_att = get_attnum(res_relid, "id");
+            AttrNumber tin_att = get_attnum(res_relid, "tin");
+
+            if (OidIsValid(pk_oid) && id_att > 0 && tin_att > 0)
+            {
+                Snapshot    snap = GetActiveSnapshot();
+                bool        pushed_snap = false;
+                ScanKeyData skey;
+                SysScanDesc sdesc;
+                HeapTuple   tup;
+                text       *id_txt = cstring_to_text(res_id);
+
+                if (snap->curcid != cur_cid)
+                {
+                    PushCopiedSnapshot(snap);
+                    UpdateActiveSnapshotCommandId();
+                    pushed_snap = true;
+                    snap = GetActiveSnapshot();
+                }
+
+                PG_TRY();
+                {
+                    ScanKeyInit(&skey, id_att, BTEqualStrategyNumber, F_TEXTEQ, PointerGetDatum(id_txt));
+                    sdesc = systable_beginscan(res_rel, pk_oid, true, snap, 1, &skey);
+                    tup = systable_getnext(sdesc);
+                    if (HeapTupleIsValid(tup))
+                    {
+                        bool  isnull;
+                        Datum d = heap_getattr(tup, tin_att, RelationGetDescr(res_rel), &isnull);
+                        if (!isnull)
+                        {
+                            res_tin = (uint64) DatumGetInt64(d);
+                            found = true;
+                        }
+                    }
+                    systable_endscan(sdesc);
+                }
+                PG_FINALLY();
+                {
+                    if (pushed_snap)
+                        PopActiveSnapshot();
+                }
+                PG_END_TRY();
+
+                pfree(id_txt);
+                used_fast_path = true;
+            }
+            table_close(res_rel, AccessShareLock);
+        }
+
+        if (!used_fast_path)
+        {
+            ambit_sys_enter(&sys_ctx);
+            PG_TRY();
+            {
+                Oid   argtypes[1] = {TEXTOID};
+                Datum argvals[1] = {CStringGetTextDatum(res_id)};
+                char  argnulls[1] = {' '};
+                int   ret;
+
+                if (SPI_connect() != SPI_OK_CONNECT)
+                    elog(ERROR, "ambit: SPI_connect failed in ambit_lookup_resource_tin");
+
+                ret = SPI_execute_with_args(
+                    "SELECT tin FROM ambit.resources WHERE id = $1",
+                    1, argtypes, argvals, argnulls, false, 1);
+
+                if (ret == SPI_OK_SELECT && SPI_processed == 1)
+                {
+                    bool  isnull;
+                    Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+                    if (!isnull)
+                    {
+                        res_tin = (uint64) DatumGetInt64(d);
+                        found = true;
+                    }
+                }
+                SPI_finish();
+            }
+            PG_FINALLY();
+            {
+                ambit_sys_exit(&sys_ctx);
+            }
+            PG_END_TRY();
+        }
+    }
+
+    {
+        AmbitResTinCacheEntry *slot = &g_res_tin_cache[g_res_tin_next];
+        g_res_tin_next = (g_res_tin_next + 1) % AMBIT_RES_TIN_CACHE_SLOTS;
+        slot->valid = true;
+        slot->xid = cur_xid;
+        slot->cid = cur_cid;
+        strlcpy(slot->resource_id, res_id, sizeof(slot->resource_id));
+        slot->found = found;
+        slot->tin = res_tin;
+    }
+
+    if (found)
+        *out_tin = res_tin;
+    return found;
+}
+
+/* ============================================================================
  * Point Permission Check: ambit_can_c / ambit.can / ambit.accessible
  * ============================================================================ */
 bool
@@ -744,86 +992,22 @@ ambit_can_c(const char *principal_id, bool is_admin,
             const char *allowed_scope,
             const char *permission_id, const char *resource_id)
 {
-    AmbitAuthSet  auth;
-    uint64        res_tin = 0;
-    bool          found = false;
-    bool          cache_hit = false;
-    TransactionId cur_xid = GetTopTransactionIdIfAny();
-    CommandId     cur_cid = GetCurrentCommandId(false);
-    AmbitSysCtx   sys_ctx;
-    int           i;
+    AmbitAuthSet auth;
+    uint64       res_tin = 0;
 
     if (is_admin)
         return true;
 
-    if (resource_id == NULL || resource_id[0] == '\0')
+    if (principal_id == NULL || principal_id[0] == '\0' ||
+        permission_id == NULL || permission_id[0] == '\0' ||
+        resource_id == NULL || resource_id[0] == '\0')
         return false;
 
     ambit_compute_auth_set(principal_id, false, allowed_scope, permission_id, &auth);
     if (auth.n_intervals == 0)
         return false;
 
-    for (i = 0; i < AMBIT_RES_TIN_CACHE_SLOTS; i++)
-    {
-        AmbitResTinCacheEntry *e = &g_res_tin_cache[i];
-        if (e->valid && e->xid == cur_xid && e->cid == cur_cid &&
-            strcmp(e->resource_id, resource_id) == 0)
-        {
-            found = e->found;
-            res_tin = e->tin;
-            cache_hit = true;
-            break;
-        }
-    }
-
-    if (!cache_hit)
-    {
-        ambit_sys_enter(&sys_ctx);
-        PG_TRY();
-        {
-            Oid   argtypes[1] = {TEXTOID};
-            Datum argvals[1] = {CStringGetTextDatum(resource_id)};
-            char  argnulls[1] = {' '};
-            int   ret;
-
-            if (SPI_connect() != SPI_OK_CONNECT)
-                elog(ERROR, "ambit: SPI_connect failed in ambit_can_c");
-
-            ret = SPI_execute_with_args(
-                "SELECT tin FROM ambit.resources WHERE id = $1",
-                1, argtypes, argvals, argnulls, false, 1);
-
-            if (ret == SPI_OK_SELECT && SPI_processed == 1)
-            {
-                bool isnull;
-                Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
-                if (!isnull)
-                {
-                    res_tin = (uint64) DatumGetInt64(d);
-                    found = true;
-                }
-            }
-            SPI_finish();
-        }
-        PG_FINALLY();
-        {
-            ambit_sys_exit(&sys_ctx);
-        }
-        PG_END_TRY();
-
-        {
-            AmbitResTinCacheEntry *slot = &g_res_tin_cache[g_res_tin_next];
-            g_res_tin_next = (g_res_tin_next + 1) % AMBIT_RES_TIN_CACHE_SLOTS;
-            slot->valid = true;
-            slot->xid = cur_xid;
-            slot->cid = cur_cid;
-            strlcpy(slot->resource_id, resource_id, sizeof(slot->resource_id));
-            slot->found = found;
-            slot->tin = res_tin;
-        }
-    }
-
-    if (!found)
+    if (!ambit_lookup_resource_tin(resource_id, &res_tin))
         return false;
 
     return ambit_tin_in_intervals(res_tin, auth.intervals, auth.n_intervals);
@@ -968,6 +1152,248 @@ ambit_accessible(PG_FUNCTION_ARGS)
     pfree(resource_id);
     pfree(permission_id);
     PG_RETURN_BOOL(res);
+}
+
+/*
+ * Track 1 Stateless Visibility Predicate (LEAKPROOF — never leaks p_resource_id in errors):
+ *   ambit.visible(p_resource_id text, p_principal_id text, p_permission text) RETURNS boolean
+ */
+Datum
+ambit_visible(PG_FUNCTION_ARGS)
+{
+    AmbitRoleInfo role;
+    char         *resource_id;
+    char         *principal_id;
+    char         *permission_id;
+    bool          res;
+
+    ambit_lookup_current_role(&role);
+
+    if (role.mode == AMBIT_ROLE_UNREGISTERED)
+    {
+        ereport(ERROR,
+                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                 errmsg("ambit.visible(): role \"%s\" is not registered in ambit.db_roles",
+                        GetUserNameFromId(GetOuterUserId(), false))));
+    }
+
+    if (role.mode == AMBIT_ROLE_ADMIN)
+    {
+        if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+            PG_RETURN_BOOL(false);
+
+        resource_id = text_to_cstring(PG_GETARG_TEXT_PP(0));
+        principal_id = text_to_cstring(PG_GETARG_TEXT_PP(1));
+        permission_id = text_to_cstring(PG_GETARG_TEXT_PP(2));
+
+        res = ambit_can_c(principal_id, false, NULL, permission_id, resource_id);
+
+        pfree(resource_id);
+        pfree(principal_id);
+        pfree(permission_id);
+        PG_RETURN_BOOL(res);
+    }
+    else
+    {
+        char caller_principal[AMBIT_MAX_PRINCIPAL_LEN];
+        char caller_scope[AMBIT_MAX_PRINCIPAL_LEN];
+        bool caller_is_admin = false;
+        bool has_scope = false;
+
+        ambit_resolve_principal(caller_principal, sizeof(caller_principal),
+                                &caller_is_admin,
+                                caller_scope, sizeof(caller_scope),
+                                &has_scope, true);
+
+        if (PG_ARGISNULL(1))
+            ereport(ERROR,
+                    (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                     errmsg("ambit.visible(): non-admin roles may only check their own principal")));
+
+        principal_id = text_to_cstring(PG_GETARG_TEXT_PP(1));
+        if (strcmp(principal_id, caller_principal) != 0)
+        {
+            pfree(principal_id);
+            ereport(ERROR,
+                    (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                     errmsg("ambit.visible(): non-admin roles may only check their own principal")));
+        }
+        pfree(principal_id);
+
+        if (PG_ARGISNULL(0) || PG_ARGISNULL(2))
+            PG_RETURN_BOOL(false);
+
+        resource_id = text_to_cstring(PG_GETARG_TEXT_PP(0));
+        permission_id = text_to_cstring(PG_GETARG_TEXT_PP(2));
+
+        res = ambit_can_c(caller_principal, false,
+                          has_scope ? caller_scope : NULL,
+                          permission_id, resource_id);
+
+        pfree(resource_id);
+        pfree(permission_id);
+        PG_RETURN_BOOL(res);
+    }
+}
+
+/*
+ * Array overload:
+ *   ambit.visible(p_resource_id text, p_principal_ids text[], p_permission text) RETURNS boolean
+ */
+Datum
+ambit_visible_any(PG_FUNCTION_ARGS)
+{
+    AmbitRoleInfo role;
+    ArrayType    *arr;
+    Datum        *elems = NULL;
+    bool         *nulls = NULL;
+    int           nelems = 0;
+    int           i;
+    char         *resource_id;
+    char         *permission_id;
+    uint64        res_tin = 0;
+    bool          have_tin = false;
+    bool          res = false;
+
+    ambit_lookup_current_role(&role);
+
+    if (role.mode == AMBIT_ROLE_UNREGISTERED)
+    {
+        ereport(ERROR,
+                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                 errmsg("ambit.visible(): role \"%s\" is not registered in ambit.db_roles",
+                        GetUserNameFromId(GetOuterUserId(), false))));
+    }
+
+    if (role.mode == AMBIT_ROLE_ADMIN)
+    {
+        if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+            PG_RETURN_BOOL(false);
+
+        arr = PG_GETARG_ARRAYTYPE_P(1);
+        deconstruct_array(arr, TEXTOID, -1, false, TYPALIGN_INT,
+                          &elems, &nulls, &nelems);
+        if (nelems <= 0)
+        {
+            if (elems) pfree(elems);
+            if (nulls) pfree(nulls);
+            PG_RETURN_BOOL(false);
+        }
+
+        resource_id = text_to_cstring(PG_GETARG_TEXT_PP(0));
+        permission_id = text_to_cstring(PG_GETARG_TEXT_PP(2));
+
+        if (resource_id[0] != '\0' && permission_id[0] != '\0')
+        {
+            for (i = 0; i < nelems; i++)
+            {
+                char        *pid;
+                AmbitAuthSet auth;
+
+                if (nulls[i])
+                    continue;
+                pid = TextDatumGetCString(elems[i]);
+                if (pid[0] == '\0')
+                {
+                    pfree(pid);
+                    continue;
+                }
+
+                ambit_compute_auth_set(pid, false, NULL, permission_id, &auth);
+                pfree(pid);
+
+                if (auth.n_intervals == 0)
+                    continue;
+
+                if (!have_tin)
+                {
+                    if (!ambit_lookup_resource_tin(resource_id, &res_tin))
+                        break;
+                    have_tin = true;
+                }
+
+                if (ambit_tin_in_intervals(res_tin, auth.intervals, auth.n_intervals))
+                {
+                    res = true;
+                    break;
+                }
+            }
+        }
+
+        pfree(resource_id);
+        pfree(permission_id);
+        if (elems) pfree(elems);
+        if (nulls) pfree(nulls);
+        PG_RETURN_BOOL(res);
+    }
+    else
+    {
+        char caller_principal[AMBIT_MAX_PRINCIPAL_LEN];
+        char caller_scope[AMBIT_MAX_PRINCIPAL_LEN];
+        bool caller_is_admin = false;
+        bool has_scope = false;
+        bool any_self = false;
+
+        ambit_resolve_principal(caller_principal, sizeof(caller_principal),
+                                &caller_is_admin,
+                                caller_scope, sizeof(caller_scope),
+                                &has_scope, true);
+
+        if (PG_ARGISNULL(1))
+            ereport(ERROR,
+                    (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                     errmsg("ambit.visible(): non-admin roles may only check their own principal")));
+
+        arr = PG_GETARG_ARRAYTYPE_P(1);
+        deconstruct_array(arr, TEXTOID, -1, false, TYPALIGN_INT,
+                          &elems, &nulls, &nelems);
+
+        for (i = 0; i < nelems; i++)
+        {
+            char *pid;
+            if (nulls[i])
+                continue;
+            pid = TextDatumGetCString(elems[i]);
+            if (strcmp(pid, caller_principal) != 0)
+            {
+                pfree(pid);
+                if (elems) pfree(elems);
+                if (nulls) pfree(nulls);
+                ereport(ERROR,
+                        (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                         errmsg("ambit.visible(): non-admin roles may only check their own principal")));
+            }
+            any_self = true;
+            pfree(pid);
+        }
+
+        if (elems) pfree(elems);
+        if (nulls) pfree(nulls);
+
+        if (!any_self || PG_ARGISNULL(0) || PG_ARGISNULL(2))
+            PG_RETURN_BOOL(false);
+
+        resource_id = text_to_cstring(PG_GETARG_TEXT_PP(0));
+        permission_id = text_to_cstring(PG_GETARG_TEXT_PP(2));
+
+        res = ambit_can_c(caller_principal, false,
+                          has_scope ? caller_scope : NULL,
+                          permission_id, resource_id);
+
+        pfree(resource_id);
+        pfree(permission_id);
+        PG_RETURN_BOOL(res);
+    }
+}
+
+/*
+ * Track 1 Stateless Point Permission Check:
+ *   ambit.allows(p_principal_id text, p_permission text, p_resource_id text) RETURNS boolean
+ */
+Datum
+ambit_allows(PG_FUNCTION_ARGS)
+{
+    return ambit_can(fcinfo);
 }
 
 /* ============================================================================
@@ -1427,6 +1853,198 @@ ambit_refresh_sort_indexes_for_subtree(uint64 sub_tin, uint64 sub_tout)
         if (SPI_connect() != SPI_OK_CONNECT)
             elog(ERROR, "ambit: SPI_connect failed in refresh_sort_indexes");
 
+        /*
+         * Step A: Refresh automatic _ambit_tin columns on protected & indexed tables.
+         */
+        {
+            bool is_subtree = (sub_tin > 0 || sub_tout < (uint64) AMBIT_MAX_TIN);
+            Oid  sys_nsp = get_namespace_oid("ambit_sys", true);
+            bool has_indexed_tbl = (OidIsValid(sys_nsp) &&
+                                    OidIsValid(get_relname_relid("indexed_tables", sys_nsp)));
+
+            if (is_subtree)
+            {
+                Oid   atypes[2] = {INT8OID, INT8OID};
+                Datum avals[2] = {Int64GetDatum((int64) sub_tin), Int64GetDatum((int64) sub_tout)};
+                char  anulls[2] = {' ', ' '};
+
+                if (has_indexed_tbl)
+                {
+                    ret = SPI_execute_with_args(
+                        "SELECT DISTINCT src.tbl, src.rcol "
+                        "FROM ("
+                        "  SELECT tp.table_regclass AS tbl_oid, tp.table_regclass::text AS tbl, "
+                        "         tp.resource_column AS rcol, tp.resource_type AS rtype "
+                        "  FROM ambit.table_policies tp WHERE tp.owner_column IS NULL "
+                        "  UNION ALL "
+                        "  SELECT it.table_regclass AS tbl_oid, it.table_regclass::text AS tbl, "
+                        "         it.resource_column AS rcol, it.resource_type AS rtype "
+                        "  FROM ambit_sys.indexed_tables it"
+                        ") src "
+                        "JOIN pg_catalog.pg_attribute a "
+                        "  ON a.attrelid = src.tbl_oid "
+                        " AND a.attname = '_ambit_tin' "
+                        " AND NOT a.attisdropped "
+                        "WHERE src.rtype IS NULL OR EXISTS ("
+                        "  SELECT 1 FROM ambit.resources r "
+                        "  WHERE r.tin >= $1 AND r.tin <= $2 "
+                        "    AND r.resource_type = src.rtype"
+                        ")",
+                        2, atypes, avals, anulls, false, 0);
+                }
+                else
+                {
+                    ret = SPI_execute_with_args(
+                        "SELECT tp.table_regclass::text, tp.resource_column "
+                        "FROM ambit.table_policies tp "
+                        "JOIN pg_catalog.pg_attribute a "
+                        "  ON a.attrelid = tp.table_regclass "
+                        " AND a.attname = '_ambit_tin' "
+                        " AND NOT a.attisdropped "
+                        "WHERE tp.owner_column IS NULL "
+                        "  AND EXISTS ("
+                        "    SELECT 1 FROM ambit.resources r "
+                        "    WHERE r.tin >= $1 AND r.tin <= $2 "
+                        "      AND r.resource_type = tp.resource_type"
+                        "  )",
+                        2, atypes, avals, anulls, false, 0);
+                }
+            }
+            else
+            {
+                if (has_indexed_tbl)
+                {
+                    ret = SPI_execute(
+                        "SELECT DISTINCT src.tbl, src.rcol "
+                        "FROM ("
+                        "  SELECT tp.table_regclass AS tbl_oid, tp.table_regclass::text AS tbl, "
+                        "         tp.resource_column AS rcol "
+                        "  FROM ambit.table_policies tp WHERE tp.owner_column IS NULL "
+                        "  UNION ALL "
+                        "  SELECT it.table_regclass AS tbl_oid, it.table_regclass::text AS tbl, "
+                        "         it.resource_column AS rcol "
+                        "  FROM ambit_sys.indexed_tables it"
+                        ") src "
+                        "JOIN pg_catalog.pg_attribute a "
+                        "  ON a.attrelid = src.tbl_oid "
+                        " AND a.attname = '_ambit_tin' "
+                        " AND NOT a.attisdropped",
+                        true, 0);
+                }
+                else
+                {
+                    ret = SPI_execute(
+                        "SELECT tp.table_regclass::text, tp.resource_column "
+                        "FROM ambit.table_policies tp "
+                        "JOIN pg_catalog.pg_attribute a "
+                        "  ON a.attrelid = tp.table_regclass "
+                        " AND a.attname = '_ambit_tin' "
+                        " AND NOT a.attisdropped "
+                        "WHERE tp.owner_column IS NULL",
+                        true, 0);
+                }
+            }
+
+            if (ret == SPI_OK_SELECT && SPI_processed > 0)
+            {
+                uint64 n_tin = SPI_processed;
+                char **t_tbls = (char **) palloc(sizeof(char *) * n_tin);
+                char **t_rcols = (char **) palloc(sizeof(char *) * n_tin);
+
+                for (i = 0; i < n_tin; i++)
+                {
+                    bool isnull;
+                    t_tbls[i] = TextDatumGetCString(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull));
+                    t_rcols[i] = TextDatumGetCString(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2, &isnull));
+                }
+
+                if (is_subtree)
+                    SPI_execute("SET LOCAL enable_seqscan = off", false, 0);
+
+                for (i = 0; i < n_tin; i++)
+                {
+                    StringInfoData tsql;
+                    const char    *skip_res = ambit_get_reparenting_res_id();
+                    initStringInfo(&tsql);
+                    if (is_subtree)
+                    {
+                        if (skip_res != NULL)
+                        {
+                            Oid   atypes[3] = {INT8OID, INT8OID, TEXTOID};
+                            Datum avals[3] = {
+                                Int64GetDatum((int64) sub_tin),
+                                Int64GetDatum((int64) sub_tout),
+                                CStringGetTextDatum(skip_res)
+                            };
+                            char  anulls[3] = {' ', ' ', ' '};
+
+                            appendStringInfo(&tsql,
+                                "UPDATE %s AS t "
+                                "SET _ambit_tin = r.tin "
+                                "FROM ambit.resources r "
+                                "WHERE r.tin >= $1 AND r.tin <= $2 "
+                                "  AND r.id <> $3 "
+                                "  AND r.id = t.%s "
+                                "  AND t._ambit_tin IS DISTINCT FROM r.tin",
+                                t_tbls[i], quote_identifier(t_rcols[i]));
+                            SPI_execute_with_args(tsql.data, 3, atypes, avals, anulls, false, 0);
+                        }
+                        else
+                        {
+                            Oid   atypes[2] = {INT8OID, INT8OID};
+                            Datum avals[2] = {Int64GetDatum((int64) sub_tin), Int64GetDatum((int64) sub_tout)};
+                            char  anulls[2] = {' ', ' '};
+
+                            appendStringInfo(&tsql,
+                                "UPDATE %s AS t "
+                                "SET _ambit_tin = r.tin "
+                                "FROM ambit.resources r "
+                                "WHERE r.tin >= $1 AND r.tin <= $2 "
+                                "  AND r.id = t.%s "
+                                "  AND t._ambit_tin IS DISTINCT FROM r.tin",
+                                t_tbls[i], quote_identifier(t_rcols[i]));
+                            SPI_execute_with_args(tsql.data, 2, atypes, avals, anulls, false, 0);
+                        }
+                    }
+                    else
+                    {
+                        if (skip_res != NULL)
+                        {
+                            Oid   atypes[1] = {TEXTOID};
+                            Datum avals[1] = {CStringGetTextDatum(skip_res)};
+                            char  anulls[1] = {' '};
+
+                            appendStringInfo(&tsql,
+                                "UPDATE %s AS t "
+                                "SET _ambit_tin = r.tin "
+                                "FROM ambit.resources r "
+                                "WHERE r.id <> $1 "
+                                "  AND r.id = t.%s "
+                                "  AND t._ambit_tin IS DISTINCT FROM r.tin",
+                                t_tbls[i], quote_identifier(t_rcols[i]));
+                            SPI_execute_with_args(tsql.data, 1, atypes, avals, anulls, false, 0);
+                        }
+                        else
+                        {
+                            appendStringInfo(&tsql,
+                                "UPDATE %s AS t "
+                                "SET _ambit_tin = r.tin "
+                                "FROM ambit.resources r "
+                                "WHERE r.id = t.%s "
+                                "  AND t._ambit_tin IS DISTINCT FROM r.tin",
+                                t_tbls[i], quote_identifier(t_rcols[i]));
+                            SPI_execute(tsql.data, false, 0);
+                        }
+                    }
+                    pfree(tsql.data);
+                }
+
+                if (is_subtree)
+                    SPI_execute("RESET enable_seqscan", false, 0);
+            }
+        }
+
+        /* Step B: Refresh registered combined GiST sort index columns */
         ret = SPI_execute(
             "SELECT table_regclass::text, key_column, resource_column, sort_expr, tie_column "
             "FROM ambit_sys.sort_indexes",
@@ -1461,9 +2079,7 @@ ambit_refresh_sort_indexes_for_subtree(uint64 sub_tin, uint64 sub_tout)
             for (i = 0; i < n_idx; i++)
             {
                 StringInfoData sql;
-                Oid            atypes[2] = {INT8OID, INT8OID};
-                Datum          avals[2] = {Int64GetDatum((int64) sub_tin), Int64GetDatum((int64) sub_tout)};
-                char           anulls[2] = {' ', ' '};
+                const char    *skip_res = ambit_get_reparenting_res_id();
                 bool           is_subtree = (sub_tin > 0 || sub_tout < (uint64) AMBIT_MAX_TIN);
 
                 /*
@@ -1506,17 +2122,150 @@ ambit_refresh_sort_indexes_for_subtree(uint64 sub_tin, uint64 sub_tout)
                     "  FROM ambit.resources c JOIN _sub s ON c.parent_id = s._res_id"
                     ") "
                     "UPDATE %s AS t "
-                    "SET %s = ambit_sys.pack_key((%s)::double precision, (t.%s)::bigint, _sub._tin, _sub._anc_tins) "
+                    "SET %s = ambit_sys.pack_key(COALESCE(ambit.to_sort_val(%s), 0.0::double precision), COALESCE(ambit.to_tie_val(t.%s), 0::bigint), _sub._tin, _sub._anc_tins) "
                     "FROM _sub "
-                    "WHERE _sub._res_id = t.%s",
+                    "WHERE _sub._res_id = t.%s%s",
                     tbls[i],
                     quote_identifier(kcols[i]),
                     sexprs[i],
                     quote_identifier(tcols[i]),
-                    quote_identifier(rcols[i]));
+                    quote_identifier(rcols[i]),
+                    skip_res != NULL ? " AND _sub._res_id <> $3" : "");
 
-                SPI_execute_with_args(sql.data, 2, atypes, avals, anulls, false, 0);
+                if (skip_res != NULL)
+                {
+                    Oid   atypes[3] = {INT8OID, INT8OID, TEXTOID};
+                    Datum avals[3] = {
+                        Int64GetDatum((int64) sub_tin),
+                        Int64GetDatum((int64) sub_tout),
+                        CStringGetTextDatum(skip_res)
+                    };
+                    char  anulls[3] = {' ', ' ', ' '};
+                    SPI_execute_with_args(sql.data, 3, atypes, avals, anulls, false, 0);
+                }
+                else
+                {
+                    Oid   atypes[2] = {INT8OID, INT8OID};
+                    Datum avals[2] = {Int64GetDatum((int64) sub_tin), Int64GetDatum((int64) sub_tout)};
+                    char  anulls[2] = {' ', ' '};
+                    SPI_execute_with_args(sql.data, 2, atypes, avals, anulls, false, 0);
+                }
                 pfree(sql.data);
+            }
+        }
+
+        /* Step C: Refresh composite ambit_ckey columns (ambit_sys.ckey_indexes) */
+        {
+            Oid sys_nsp = get_namespace_oid("ambit_sys", true);
+            if (OidIsValid(sys_nsp) && OidIsValid(get_relname_relid("ckey_indexes", sys_nsp)))
+            {
+                ret = SPI_execute(
+                    "SELECT ck.table_regclass::text, ck.key_column, ck.resource_column, "
+                    "       ck.col_attnums, ck.col_collations, ck.col_descs, ck.col_nulls_first "
+                    "FROM ambit_sys.ckey_indexes ck "
+                    "JOIN pg_catalog.pg_class c ON c.oid = ck.table_regclass",
+                    true, 0);
+
+                if (ret == SPI_OK_SELECT && SPI_processed > 0)
+                {
+                    uint64 n_ck = SPI_processed;
+                    char **ck_tbls = (char **) palloc(sizeof(char *) * n_ck);
+                    char **ck_kcols = (char **) palloc(sizeof(char *) * n_ck);
+                    char **ck_rcols = (char **) palloc(sizeof(char *) * n_ck);
+                    Datum *ck_atts = (Datum *) palloc(sizeof(Datum) * n_ck);
+                    Datum *ck_colls = (Datum *) palloc(sizeof(Datum) * n_ck);
+                    Datum *ck_descs = (Datum *) palloc(sizeof(Datum) * n_ck);
+                    Datum *ck_nfirst = (Datum *) palloc(sizeof(Datum) * n_ck);
+
+                    for (i = 0; i < n_ck; i++)
+                    {
+                        HeapTuple tup = SPI_tuptable->vals[i];
+                        TupleDesc td = SPI_tuptable->tupdesc;
+                        bool      isnull;
+
+                        ck_tbls[i] = TextDatumGetCString(SPI_getbinval(tup, td, 1, &isnull));
+                        ck_kcols[i] = TextDatumGetCString(SPI_getbinval(tup, td, 2, &isnull));
+                        ck_rcols[i] = TextDatumGetCString(SPI_getbinval(tup, td, 3, &isnull));
+                        ck_atts[i] = datumCopy(SPI_getbinval(tup, td, 4, &isnull), false, -1);
+                        ck_colls[i] = datumCopy(SPI_getbinval(tup, td, 5, &isnull), false, -1);
+                        ck_descs[i] = datumCopy(SPI_getbinval(tup, td, 6, &isnull), false, -1);
+                        ck_nfirst[i] = datumCopy(SPI_getbinval(tup, td, 7, &isnull), false, -1);
+                    }
+
+                    for (i = 0; i < n_ck; i++)
+                    {
+                        StringInfoData sql;
+                        const char    *skip_res = ambit_get_reparenting_res_id();
+                        bool           is_subtree = (sub_tin > 0 || sub_tout < (uint64) AMBIT_MAX_TIN);
+
+                        if (is_subtree)
+                            SPI_execute("SET LOCAL enable_seqscan = off", false, 0);
+
+                        initStringInfo(&sql);
+                        appendStringInfo(&sql,
+                            "WITH RECURSIVE "
+                            "_roots AS ("
+                            "  SELECT r.id, r.parent_id, r.tin "
+                            "  FROM ambit.resources r "
+                            "  WHERE r.tin >= $1 AND r.tin <= $2 AND r.tout <= $2 "
+                            "    AND (r.parent_id IS NULL OR NOT EXISTS ("
+                            "      SELECT 1 FROM ambit.resources p "
+                            "      WHERE p.id = r.parent_id AND p.tin >= $1 AND p.tin <= $2 AND p.tout <= $2"
+                            "    ))"
+                            "), "
+                            "_up(_root_id, _cur_parent, _anc_tins, _depth) AS ("
+                            "  SELECT r.id, r.parent_id, ARRAY[r.tin], 1 FROM _roots r "
+                            "  UNION ALL "
+                            "  SELECT u._root_id, p.parent_id, (u._anc_tins || p.tin)[1:16], u._depth + 1 "
+                            "  FROM _up u JOIN ambit.resources p ON p.id = u._cur_parent "
+                            "  WHERE u._depth < 16"
+                            "), "
+                            "_root_anc AS ("
+                            "  SELECT DISTINCT ON (_root_id) _root_id, _anc_tins "
+                            "  FROM _up ORDER BY _root_id, _depth DESC"
+                            "), "
+                            "_sub(_res_id, _tin, _anc_tins) AS ("
+                            "  SELECT r.id, r.tin, ra._anc_tins "
+                            "  FROM _roots r JOIN _root_anc ra ON ra._root_id = r.id "
+                            "  UNION ALL "
+                            "  SELECT c.id, c.tin, (ARRAY[c.tin] || s._anc_tins)[1:16] "
+                            "  FROM ambit.resources c JOIN _sub s ON c.parent_id = s._res_id"
+                            ") "
+                            "UPDATE %s AS t "
+                            "SET %s = ambit_sys.build_row_ckey(t, $3::smallint[], $4::oid[], $5::boolean[], $6::boolean[], _sub._tin, _sub._anc_tins) "
+                            "FROM _sub "
+                            "WHERE _sub._res_id = t.%s%s",
+                            ck_tbls[i],
+                            quote_identifier(ck_kcols[i]),
+                            quote_identifier(ck_rcols[i]),
+                            skip_res != NULL ? " AND _sub._res_id <> $7" : "");
+
+                        if (skip_res != NULL)
+                        {
+                            Oid   atypes[7] = {INT8OID, INT8OID, INT2ARRAYOID, OIDARRAYOID, BOOLARRAYOID, BOOLARRAYOID, TEXTOID};
+                            Datum avals[7] = {
+                                Int64GetDatum((int64) sub_tin),
+                                Int64GetDatum((int64) sub_tout),
+                                ck_atts[i], ck_colls[i], ck_descs[i], ck_nfirst[i],
+                                CStringGetTextDatum(skip_res)
+                            };
+                            char  anulls[7] = {' ', ' ', ' ', ' ', ' ', ' ', ' '};
+                            SPI_execute_with_args(sql.data, 7, atypes, avals, anulls, false, 0);
+                        }
+                        else
+                        {
+                            Oid   atypes[6] = {INT8OID, INT8OID, INT2ARRAYOID, OIDARRAYOID, BOOLARRAYOID, BOOLARRAYOID};
+                            Datum avals[6] = {
+                                Int64GetDatum((int64) sub_tin),
+                                Int64GetDatum((int64) sub_tout),
+                                ck_atts[i], ck_colls[i], ck_descs[i], ck_nfirst[i]
+                            };
+                            char  anulls[6] = {' ', ' ', ' ', ' ', ' ', ' '};
+                            SPI_execute_with_args(sql.data, 6, atypes, avals, anulls, false, 0);
+                        }
+                        pfree(sql.data);
+                    }
+                }
             }
         }
         SPI_finish();
@@ -1830,11 +2579,29 @@ ambit_create_resource_c(const char *res_id,
             char  tnulls[1] = {' '};
             bool  isnull;
 
-            /* Validate resource_type exists AND determine whether it is a strict leaf type */
+            /*
+             * Validate resource_type exists AND determine whether it is a strict
+             * leaf type (which safely gets minimal width = 2).
+             *
+             * A type is ONLY a strict leaf if:
+             *   1. No resource_type explicitly lists $1 in allowed_parents, AND
+             *   2. No unconstrained child type (allowed_parents = '{}') exists that
+             *      isn't itself referenced as a parent type in another type's
+             *      allowed_parents (schemas that leave allowed_parents = '{}' on
+             *      child types mean "any parent allowed", so every type may acquire
+             *      children and must allocate expandable Euler headroom).
+             */
             ret = SPI_execute_with_args(
                 "SELECT NOT EXISTS ("
                 "  SELECT 1 FROM ambit.resource_types child "
                 "  WHERE $1 = ANY(child.allowed_parents)"
+                ") AND NOT EXISTS ("
+                "  SELECT 1 FROM ambit.resource_types child "
+                "  WHERE pg_catalog.cardinality(child.allowed_parents) = 0 "
+                "    AND NOT EXISTS ("
+                "      SELECT 1 FROM ambit.resource_types gc "
+                "      WHERE child.id = ANY(gc.allowed_parents)"
+                "    )"
                 ") FROM ambit.resource_types WHERE id = $1",
                 1, ttypes, tvals, tnulls, false, 1);
 

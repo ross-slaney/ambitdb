@@ -111,7 +111,7 @@ export function App() {
       setCreateFeedback({
         kind: "success",
         status: 201,
-        message: "Created task via plain INSERT INTO app.tasks."
+        message: "Verified ambit.allows(..., 'task.create') and inserted into app.tasks."
       });
     } catch (err) {
       if (err instanceof ApiRequestError) {
@@ -140,7 +140,7 @@ export function App() {
         [task.id]: {
           kind: "success",
           status: 200,
-          message: "Completed via column policy task.complete (status, completed_at)."
+          message: "Completed after stateless ambit.allows(..., 'task.complete') check in C."
         }
       }));
     } catch (err) {
@@ -181,7 +181,7 @@ export function App() {
         [taskId]: {
           kind: "success",
           status: 200,
-          message: "Renamed via column policy project.write (title)."
+          message: "Renamed after stateless ambit.allows(..., 'project.write') check in C."
         }
       }));
     } catch (err) {
@@ -205,8 +205,8 @@ export function App() {
     <div className="app-shell">
       <header className="top-bar">
         <div>
-          <div className="eyebrow">AmbitDB · Python FastAPI + React</div>
-          <h1>Plain SQL authorization inside PostgreSQL</h1>
+          <div className="eyebrow">AmbitDB v0.6.0 · Track 1 Stateless Python FastAPI + React</div>
+          <h1>Stateless ~1 ms SQL authorization inside PostgreSQL</h1>
         </div>
         <button
           type="button"
@@ -221,8 +221,9 @@ export function App() {
         <div className="persona-bar-header">
           <strong>Act as persona</strong>
           <span className="muted">
-            Demo stand-in header <code>X-Demo-User</code> — FastAPI passes this principal to{" "}
-            <code>SELECT ambit.set_principal(%s)</code> inside a pooled transaction.
+            Demo stand-in header <code>X-Demo-User</code> — FastAPI passes{" "}
+            <code>principal_id</code> statelessly to <code>ambit.visible(...)</code> and{" "}
+            <code>ambit.allows(...)</code> on one standard <code>psycopg_pool</code>.
           </span>
         </div>
         <div className="persona-grid">
@@ -260,8 +261,8 @@ export function App() {
                 <code>{persona.id}</code>.
               </p>
               <p className="muted">
-                No <code>WHERE org_id = ...</code> filter exists in FastAPI. PostgreSQL returned only
-                projects this principal is permitted to see.
+                <code>WHERE ambit.visible(resource_id, %(principal_id)s, &apos;project.read&apos;)</code>{" "}
+                executes via <code>AmbitSubtreeIndexScan</code> in ~1 ms with zero RLS policies.
               </p>
             </div>
           ) : (
@@ -427,8 +428,8 @@ export function App() {
               </button>
             </div>
             <p className="muted">
-              Exact statements executed on the shared <code>psycopg_pool</code> connection. Every
-              handler runs plain SQL with zero manual tenant filters or role checks.
+              Stateless Track 1 statements executed on the shared <code>psycopg_pool</code>{" "}
+              connection (zero RLS policies, zero <code>set_principal</code> state).
             </p>
             <div className="sql-list">
               {sqlTraces.map((entry) => (
@@ -447,10 +448,8 @@ export function App() {
                     </span>
                   </div>
                   <pre className="sql-code">
-{`${entry.txMode};
-SELECT ambit.set_principal('${entry.principal}');
-${entry.sql};
-${entry.status >= 400 ? "ROLLBACK;" : "COMMIT;"}`}
+{`-- Mode: ${entry.txMode} | Principal: ${entry.principal}
+${entry.sql};`}
                   </pre>
                   {entry.errorMessage && (
                     <div className="sql-error-note">{entry.errorMessage}</div>

@@ -1,6 +1,8 @@
-// Automated E2E + adversarial security suite against real ghcr.io/ross-slaney/ambitdb:0.4.0
+// Automated E2E + adversarial security suite against real AmbitDB v0.6.0 (pg_ambit 1.3)
 // + stock postgrest/postgrest:v12.2.8 + OIDC PKCE (matching oidc-client-ts flow).
-// Verifies the org -> list -> item resource tree with ZERO shadow org/tenant tables and ZERO tenant_id columns.
+// Verifies the org -> list -> item resource tree with ZERO shadow org/tenant tables,
+// ZERO tenant_id columns, ZERO manual create_sort_index calls, and EXPLAIN-verified
+// Custom Scan (AmbitSubtreeIndexScan) under protect_table FORCE RLS!
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -12,9 +14,12 @@ import { fileURLToPath } from "node:url";
 import { createDevOidcServer } from "../local/dev-oidc/server.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const AMBITDB_IMAGE = process.env.AMBITDB_IMAGE || process.env.AMBIT_IMAGE || "ghcr.io/ross-slaney/ambitdb:0.4.0";
+const AMBIT_IMAGE =
+  process.env.AMBIT_IMAGE ||
+  process.env.AMBITDB_IMAGE ||
+  "ghcr.io/ross-slaney/ambitdb:0.6.0";
 const PGRST_IMAGE = process.env.POSTGREST_IMAGE || "postgrest/postgrest:v12.2.8";
-const SUFFIX = crypto.randomBytes(4).toString("hex");
+const SUFFIX = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
 const NET = `ambit-todo-net-${SUFFIX}`;
 const DB_CTR = `ambit-todo-db-${SUFFIX}`;
 const PGRST_CTR = `ambit-todo-pgrst-${SUFFIX}`;
@@ -40,7 +45,7 @@ async function pkceLogin(oidcUrl, userKey) {
   const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
   const state = crypto.randomBytes(8).toString("hex");
   const nonce = crypto.randomBytes(8).toString("hex");
-  const redirectUri = "http://localhost:5173/callback";
+  const redirectUri = "http://127.0.0.1/callback";
 
   const authRes = await fetch(meta.authorization_endpoint, {
     method: "POST",
@@ -90,10 +95,11 @@ async function rest(baseUrl, token, reqPath, init = {}) {
   return { status: res.status, body };
 }
 
-test("Resource-tree PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
+test("Track 2B Resource-tree PostgREST + AmbitDB 0.6.0 OIDC & AmbitSubtreeIndexScan end-to-end", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ambit-todo-"));
   const jwksPath = path.join(tmpDir, "jwks.json");
   const oidc = createDevOidcServer({ defaultAudience: "ambitdb:db:local", jwksOutputPath: jwksPath });
+  // Bind ephemeral port (0) on 127.0.0.1 — never collides with pre-existing local containers
   const addr = await oidc.listen(0, "127.0.0.1");
   const oidcUrl = `http://127.0.0.1:${addr.port}`;
   oidc.setIssuer(oidcUrl);
@@ -108,6 +114,7 @@ test("Resource-tree PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  // DB container stays strictly on the isolated Docker bridge network (no host port 5432 published)
   docker("network", "create", NET);
   docker(
     "run", "-d", "--name", DB_CTR, "--network", NET,
@@ -115,7 +122,7 @@ test("Resource-tree PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
     "-e", "POSTGRES_PASSWORD=pgrst-e2e-admin",
     "-v", `${path.join(ROOT, "schema.sql")}:/docker-entrypoint-initdb.d/020-schema.sql:ro`,
     "-v", `${path.join(ROOT, "local", "seed.sql")}:/docker-entrypoint-initdb.d/030-seed.sql:ro`,
-    AMBITDB_IMAGE
+    AMBIT_IMAGE
   );
 
   // Wait on TCP (-h 127.0.0.1) so we don't race docker-entrypoint.sh's temporary Unix-socket initdb shutdown
@@ -128,13 +135,50 @@ test("Resource-tree PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
   docker("exec", "-e", "PGPASSWORD=pgrst-e2e-admin", DB_CTR, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "ambit_todos", "-v", "ON_ERROR_STOP=1", "-f", "/docker-entrypoint-initdb.d/020-schema.sql");
   docker("exec", "-e", "PGPASSWORD=pgrst-e2e-admin", DB_CTR, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "ambit_todos", "-v", "ON_ERROR_STOP=1", "-f", "/docker-entrypoint-initdb.d/030-seed.sql");
 
-  // Assert zero tenant_id / org_id columns exist anywhere in public
+  // Assert pg_ambit 1.3+, zero tenant_id/org_id columns, zero legacy create_sort_index, and auto-mirrored ckey indexes
   const badCols = docker(
     "exec", "-e", "PGPASSWORD=pgrst-e2e-admin", DB_CTR, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "ambit_todos", "-tAc",
     "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND column_name IN ('tenant_id', 'org_id')"
   );
   assert.equal(badCols, "0", "Schema must not contain tenant_id or org_id columns");
 
+  const legacySortCount = docker(
+    "exec", "-e", "PGPASSWORD=pgrst-e2e-admin", DB_CTR, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "ambit_todos", "-tAc",
+    "SELECT count(*) FROM ambit_sys.sort_indexes"
+  );
+  assert.equal(legacySortCount, "0", "Schema must not use legacy ambit.create_sort_index");
+
+  const mirroredCkeyCount = Number(
+    docker(
+      "exec", "-e", "PGPASSWORD=pgrst-e2e-admin", DB_CTR, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "ambit_todos", "-tAc",
+      "SELECT count(*) FROM ambit_sys.ckey_indexes WHERE table_regclass IN ('public.lists'::regclass, 'public.items'::regclass)"
+    )
+  );
+  assert.ok(mirroredCkeyCount >= 4, `Expected auto-mirrored ambit_ckey_ops GiST indexes on lists & items, got ${mirroredCkeyCount}`);
+
+  // Verify EXPLAIN under protect_table FORCE RLS (executing as postgrest_api delegate bound to user:alice)
+  // selects Custom Scan (AmbitSubtreeIndexScan) on ORDER BY ... LIMIT ... for both lists and items!
+  const listsExplain = docker(
+    "exec", "-e", "PGPASSWORD=pgrst-local-dev", DB_CTR,
+    "psql", "-h", "127.0.0.1", "-U", "postgrest_api", "-d", "ambit_todos", "-v", "ON_ERROR_STOP=1",
+    "-c", "BEGIN; SELECT ambit.set_principal('user:alice'); EXPLAIN (COSTS OFF) SELECT id, resource_id, title, created_at FROM public.lists ORDER BY created_at DESC, id DESC LIMIT 20; COMMIT;"
+  );
+  assert.ok(
+    listsExplain.includes("Custom Scan (AmbitSubtreeIndexScan)"),
+    `Expected Custom Scan (AmbitSubtreeIndexScan) on public.lists ORDER BY ... LIMIT 20 under protect_table RLS, got:\n${listsExplain}`
+  );
+
+  const itemsExplain = docker(
+    "exec", "-e", "PGPASSWORD=pgrst-local-dev", DB_CTR,
+    "psql", "-h", "127.0.0.1", "-U", "postgrest_api", "-d", "ambit_todos", "-v", "ON_ERROR_STOP=1",
+    "-c", "BEGIN; SELECT ambit.set_principal('user:alice'); EXPLAIN (COSTS OFF) SELECT id, list_id, resource_id, title, created_at FROM public.items WHERE list_id = 1 ORDER BY id ASC LIMIT 20; COMMIT;"
+  );
+  assert.ok(
+    itemsExplain.includes("Custom Scan (AmbitSubtreeIndexScan)"),
+    `Expected Custom Scan (AmbitSubtreeIndexScan) on public.items WHERE list_id = 1 ORDER BY id ASC LIMIT 20 under protect_table RLS, got:\n${itemsExplain}`
+  );
+
+  // Publish PostgREST on an OS-assigned ephemeral loopback port (127.0.0.1:0:3000)
   docker(
     "run", "-d", "--name", PGRST_CTR, "--network", NET,
     "-p", "127.0.0.1:0:3000",
@@ -192,13 +236,13 @@ test("Resource-tree PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
   assert.deepEqual(malloryTeammates.body.map((x) => x.email), ["mallory@globex.local"]);
 
   // Lists return computed org_resource_id straight from ambit.resources Euler intervals
-  const aliceLists = await rest(restUrl, alice, "/lists?select=*,org_resource_id&order=id.asc");
+  const aliceLists = await rest(restUrl, alice, "/lists?select=*,org_resource_id&order=id.asc&limit=20");
   assert.equal(aliceLists.status, 200);
   const acmeList = aliceLists.body[0];
   assert.equal(acmeList.resource_id, "list:acme_launch");
   assert.equal(acmeList.org_resource_id, "org:acme");
 
-  const malloryLists = await rest(restUrl, mallory, "/lists?select=*,org_resource_id");
+  const malloryLists = await rest(restUrl, mallory, "/lists?select=*,org_resource_id&order=id.desc&limit=20");
   assert.deepEqual(malloryLists.body.map((x) => x.resource_id), ["list:globex_secret"]);
   assert.equal(malloryLists.body[0].org_resource_id, "org:globex");
 
@@ -329,7 +373,10 @@ test("Resource-tree PostgREST + AmbitDB 0.4.0 OIDC end-to-end", async (t) => {
 
   // 5. Leaf-to-root cascade delete cleans up ambit.resources atomically
   assert.ok([200, 204].includes((await rest(restUrl, bob, `/lists?id=eq.${bobList.id}`, { method: "DELETE" })).status));
-  const rem = docker("exec", DB_CTR, "psql", "-U", "postgres", "-d", "ambit_todos", "-tAc",
-    `SELECT count(*) FROM ambit.resources WHERE id = '${bobList.resource_id}'`);
+  const rem = docker(
+    "exec", "-e", "PGPASSWORD=pgrst-e2e-admin", DB_CTR,
+    "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "ambit_todos", "-tAc",
+    `SELECT count(*) FROM ambit.resources WHERE id = '${bobList.resource_id}'`
+  );
   assert.equal(rem, "0");
 });

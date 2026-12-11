@@ -77,16 +77,24 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run FastAPI + React pytest integration suite
+      - name: Run FastAPI + React pytest integration suite & Python SDK check
         working-directory: examples/fastapi-react/backend
         run: |
           pip install -r requirements.txt
+          pip install -e ../../../sdks/python
+          python -c "import ambitdb; assert ambitdb.__version__ == '0.6.0'"
           ADMIN_SERVER_URL="postgresql://postgres@localhost:5432/postgres" pytest -v
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Typecheck & build @ambitdb/client TypeScript SDK
+        working-directory: sdks/typescript
+        run: |
+          npm install
+          npm run build
 
       - name: Build FastAPI + React frontend
         working-directory: examples/fastapi-react/frontend

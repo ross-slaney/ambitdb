@@ -1,0 +1,49 @@
+{
+  "name": "@ambitdb/client",
+  "version": "0.6.0",
+  "description": "Thin, zero-dependency TypeScript/JavaScript client for AmbitDB (pg_ambit 1.3+): Track 1 stateless authorization & keyset pagination (~1 ms AmbitSubtreeIndexScan) and Track 2 per-principal PostgreSQL logins.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  },
+  "peerDependencies": {
+    "pg": ">=8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "pg": {
+      "optional": true
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ross-slaney/ambitdb.git",
+    "directory": "sdks/typescript"
+  },
+  "keywords": [
+    "ambitdb",
+    "postgresql",
+    "authorization",
+    "fga",
+    "rbac",
+    "rebac",
+    "rls"
+  ]
+}
