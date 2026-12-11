@@ -1615,6 +1615,126 @@ END;
 $$;
 
 -- Track 2 Per-Principal Logins & Caller-Scoped Helpers
+CREATE OR REPLACE FUNCTION ambit_sys.provision_principal_pg_role(
+    p_principal_id text,
+    p_role         text,
+    p_password     text
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, ambit, ambit_sys
+AS $$
+DECLARE
+    v_slug     text;
+    v_expected text;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles r
+        WHERE r.rolname = SESSION_USER
+          AND (
+              r.rolsuper
+              OR EXISTS (
+                  SELECT 1 FROM pg_catalog.pg_database d
+                  WHERE d.datname = pg_catalog.current_database()
+                    AND d.datdba = r.oid
+              )
+              OR EXISTS (
+                  SELECT 1 FROM ambit.db_roles dr
+                  WHERE dr.pg_role = SESSION_USER
+                    AND dr.mode = 'admin'
+              )
+          )
+    ) THEN
+        RAISE EXCEPTION 'ambit: principal role management requires admin privileges'
+            USING ERRCODE = '42501';
+    END IF;
+
+    v_slug := pg_catalog.lower(pg_catalog.regexp_replace(p_principal_id, '[^a-zA-Z0-9]+', '_', 'g'));
+    v_slug := pg_catalog.btrim(v_slug, '_');
+    IF v_slug = '' THEN
+        v_slug := 'p';
+    END IF;
+    v_slug := pg_catalog.substr(v_slug, 1, 42);
+    v_expected := 'ambit_p_' || v_slug || '_' || pg_catalog.substr(pg_catalog.md5(pg_catalog.current_database() || ':' || p_principal_id), 1, 8);
+
+    IF p_role IS DISTINCT FROM v_expected THEN
+        RAISE EXCEPTION 'ambit: invalid principal role name "%"', p_role
+            USING ERRCODE = '42501';
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = v_expected) THEN
+        EXECUTE pg_catalog.format(
+            'ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD %L',
+            v_expected, p_password
+        );
+    ELSE
+        EXECUTE pg_catalog.format(
+            'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD %L',
+            v_expected, p_password
+        );
+    END IF;
+
+    EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO %I', pg_catalog.current_database(), v_expected);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION ambit_sys.drop_principal_pg_role(
+    p_principal_id text,
+    p_role         text
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, ambit, ambit_sys
+AS $$
+DECLARE
+    v_slug     text;
+    v_expected text;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles r
+        WHERE r.rolname = SESSION_USER
+          AND (
+              r.rolsuper
+              OR EXISTS (
+                  SELECT 1 FROM pg_catalog.pg_database d
+                  WHERE d.datname = pg_catalog.current_database()
+                    AND d.datdba = r.oid
+              )
+              OR EXISTS (
+                  SELECT 1 FROM ambit.db_roles dr
+                  WHERE dr.pg_role = SESSION_USER
+                    AND dr.mode = 'admin'
+              )
+          )
+    ) THEN
+        RAISE EXCEPTION 'ambit: principal role management requires admin privileges'
+            USING ERRCODE = '42501';
+    END IF;
+
+    v_slug := pg_catalog.lower(pg_catalog.regexp_replace(p_principal_id, '[^a-zA-Z0-9]+', '_', 'g'));
+    v_slug := pg_catalog.btrim(v_slug, '_');
+    IF v_slug = '' THEN
+        v_slug := 'p';
+    END IF;
+    v_slug := pg_catalog.substr(v_slug, 1, 42);
+    v_expected := 'ambit_p_' || v_slug || '_' || pg_catalog.substr(pg_catalog.md5(pg_catalog.current_database() || ':' || p_principal_id), 1, 8);
+
+    IF p_role IS DISTINCT FROM v_expected THEN
+        RAISE EXCEPTION 'ambit: invalid principal role name "%"', p_role
+            USING ERRCODE = '42501';
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = v_expected) THEN
+        EXECUTE pg_catalog.format('REVOKE ALL PRIVILEGES ON DATABASE %I FROM %I', pg_catalog.current_database(), v_expected);
+        EXECUTE pg_catalog.format('REASSIGN OWNED BY %I TO CURRENT_USER', v_expected);
+        EXECUTE pg_catalog.format('DROP OWNED BY %I', v_expected);
+        EXECUTE pg_catalog.format('DROP ROLE IF EXISTS %I', v_expected);
+    END IF;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION ambit.create_principal_login(
     p_principal_id      text,
     p_password          text    DEFAULT NULL,
@@ -1654,7 +1774,7 @@ BEGIN
         v_slug := 'p';
     END IF;
     v_slug := pg_catalog.substr(v_slug, 1, 42);
-    v_role := 'ambit_p_' || v_slug || '_' || pg_catalog.substr(pg_catalog.md5(p_principal_id), 1, 8);
+    v_role := 'ambit_p_' || v_slug || '_' || pg_catalog.substr(pg_catalog.md5(pg_catalog.current_database() || ':' || p_principal_id), 1, 8);
 
     v_pass := COALESCE(
         p_password,
@@ -1662,19 +1782,7 @@ BEGIN
         || pg_catalog.substr(pg_catalog.md5(pg_catalog.gen_random_uuid()::text), 1, 16)
     );
 
-    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = v_role) THEN
-        EXECUTE pg_catalog.format(
-            'ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD %L',
-            v_role, v_pass
-        );
-    ELSE
-        EXECUTE pg_catalog.format(
-            'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD %L',
-            v_role, v_pass
-        );
-    END IF;
-
-    EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO %I', pg_catalog.current_database(), v_role);
+    PERFORM ambit_sys.provision_principal_pg_role(p_principal_id, v_role, v_pass);
 
     INSERT INTO ambit.db_roles (pg_role, mode, principal_id, allowed_scope_resource_id, read_only)
     VALUES (v_role, 'direct', p_principal_id, p_scope_resource_id, v_ro)
@@ -1717,9 +1825,7 @@ BEGIN
         DELETE FROM ambit.db_roles dr WHERE dr.pg_role = v_role;
 
         IF v_role LIKE 'ambit_p_%' AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = v_role) THEN
-            EXECUTE pg_catalog.format('REASSIGN OWNED BY %I TO CURRENT_USER', v_role);
-            EXECUTE pg_catalog.format('DROP OWNED BY %I', v_role);
-            EXECUTE pg_catalog.format('DROP ROLE IF EXISTS %I', v_role);
+            PERFORM ambit_sys.drop_principal_pg_role(p_principal_id, v_role);
         END IF;
 
         v_dropped := v_dropped + 1;
