@@ -1,4 +1,4 @@
-"""FastAPI backend in AmbitDB v0.6.0 Track 1 — Stateless Backend Mode."""
+"""FastAPI backend in AmbitDB v0.7.0 Track 1 — Stateless Backend Mode."""
 
 from __future__ import annotations
 
@@ -166,7 +166,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
 
     app = FastAPI(
         title="AmbitDB FastAPI + React Example (Track 1 Stateless)",
-        version="0.6.0",
+        version="0.7.0",
         lifespan=lifespan,
     )
     app.state.pool = pool

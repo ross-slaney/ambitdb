@@ -1,6 +1,6 @@
 services:
   db:
-    image: ${AMBIT_IMAGE:-ghcr.io/ross-slaney/ambitdb:0.6.0}
+    image: ${AMBIT_IMAGE:-ghcr.io/ross-slaney/ambitdb:0.7.0}
     environment:
       POSTGRES_DB: ambit_todos
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ambit-local-dev}

@@ -1,5 +1,5 @@
 /**
- * @ambitdb/client v0.6.0
+ * @ambitdb/client v0.7.0
  *
  * Thin, zero-dependency TypeScript client for AmbitDB (pg_ambit 1.3+).
  * Works with node-postgres (`pg.Pool`, `pg.PoolClient`, `pg.Client`) and any compatible SQL driver.

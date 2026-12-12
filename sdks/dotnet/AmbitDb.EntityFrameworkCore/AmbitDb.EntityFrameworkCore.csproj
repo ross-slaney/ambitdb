@@ -5,11 +5,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>AmbitDb.EntityFrameworkCore</PackageId>
-    <Version>0.6.0</Version>
+    <Version>0.7.0</Version>
     <Authors>Ross Slaney</Authors>
     <Company>Genius Technology, Inc.</Company>
     <Copyright>Copyright (c) 2026 Genius Technology, Inc.</Copyright>
-    <Description>Entity Framework Core integration for AmbitDB (pg_ambit 1.3+): Track 1 stateless backend mode (zero RLS ceremony, queryable ambit.* catalog, same-transaction SaveChanges grant/resource staging, ~1 ms AmbitSubtreeIndexScan keyset pagination) and Track 2 scoped/per-principal logins &amp; delegate pooling.</Description>
+    <Description>Entity Framework Core integration for AmbitDB (pg_ambit 1.3+): IAmbitResourceEntity automatic tree sync, fluent SeedAmbitAsync, TraceAccessAsync, embedded /ambit admin console, Track 1 stateless ~1 ms AmbitSubtreeIndexScan keyset pagination, and Track 2 scoped logins.</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/ross-slaney/ambitdb</RepositoryUrl>
     <RepositoryType>git</RepositoryType>

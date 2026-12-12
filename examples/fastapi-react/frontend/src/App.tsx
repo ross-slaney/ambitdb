@@ -205,7 +205,7 @@ export function App() {
     <div className="app-shell">
       <header className="top-bar">
         <div>
-          <div className="eyebrow">AmbitDB v0.6.0 · Track 1 Stateless Python FastAPI + React</div>
+          <div className="eyebrow">AmbitDB v0.7.0 · Track 1 Stateless Python FastAPI + React</div>
           <h1>Stateless ~1 ms SQL authorization inside PostgreSQL</h1>
         </div>
         <button

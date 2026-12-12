@@ -1432,11 +1432,19 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, ambit, ambit_sys
 AS $$
 DECLARE
-    v_tbl         text := p_table::text;
-    v_item        jsonb;
-    v_action_keys text[];
-    v_tin_idx     text := '_ambit_tin_' || p_table::oid::text || '_idx';
+    v_tbl           text := p_table::text;
+    v_item          jsonb;
+    v_action_keys   text[];
+    v_tin_idx       text := '_ambit_tin_' || p_table::oid::text || '_idx';
+    v_had_rls       boolean := false;
+    v_had_force_rls boolean := false;
+    v_has_rows      boolean := false;
 BEGIN
+    SELECT c.relrowsecurity, c.relforcerowsecurity
+    INTO v_had_rls, v_had_force_rls
+    FROM pg_catalog.pg_class c
+    WHERE c.oid = p_table;
+
     INSERT INTO ambit.table_policies (
         table_regclass, resource_column, resource_type, owns_resource,
         parent_column, parent_table, select_permission, insert_permission,
@@ -1484,100 +1492,130 @@ BEGIN
         END LOOP;
     END IF;
 
-    -- Enable & Force Row Level Security unconditionally
-    EXECUTE pg_catalog.format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', v_tbl);
-    EXECUTE pg_catalog.format('ALTER TABLE %s FORCE ROW LEVEL SECURITY', v_tbl);
+    PERFORM ambit_sys.set_in_index_sync(true);
+    BEGIN
+        -- Temporarily disable RLS during _ambit_tin & _ambit_ck_* backfill so non-superuser
+        -- NOBYPASSRLS table owners backfill every row cleanly; ENABLE + FORCE RLS after sync finishes.
+        IF COALESCE(v_had_force_rls, false) THEN
+            EXECUTE pg_catalog.format('ALTER TABLE %s NO FORCE ROW LEVEL SECURITY', v_tbl);
+        END IF;
+        IF COALESCE(v_had_rls, false) THEN
+            EXECUTE pg_catalog.format('ALTER TABLE %s DISABLE ROW LEVEL SECURITY', v_tbl);
+        END IF;
 
-    -- Idempotently recreate RLS policies
-    EXECUTE pg_catalog.format('DROP POLICY IF EXISTS ambit_select ON %s', v_tbl);
-    EXECUTE pg_catalog.format('DROP POLICY IF EXISTS ambit_insert ON %s', v_tbl);
-    EXECUTE pg_catalog.format('DROP POLICY IF EXISTS ambit_update ON %s', v_tbl);
-    EXECUTE pg_catalog.format('DROP POLICY IF EXISTS ambit_delete ON %s', v_tbl);
+        -- Idempotently recreate RLS policies
+        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS ambit_select ON %s', v_tbl);
+        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS ambit_insert ON %s', v_tbl);
+        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS ambit_update ON %s', v_tbl);
+        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS ambit_delete ON %s', v_tbl);
 
-    IF p_owner_column IS NOT NULL THEN
-        EXECUTE pg_catalog.format(
-            'CREATE POLICY ambit_select ON %s FOR SELECT USING (ambit.is_owner(%I))',
-            v_tbl, p_owner_column
-        );
-        EXECUTE pg_catalog.format(
-            'CREATE POLICY ambit_insert ON %s FOR INSERT WITH CHECK (ambit.is_owner(%I))',
-            v_tbl, p_owner_column
-        );
-        EXECUTE pg_catalog.format(
-            'CREATE POLICY ambit_update ON %s FOR UPDATE USING (ambit.is_owner(%I)) WITH CHECK (ambit.is_owner(%I))',
-            v_tbl, p_owner_column, p_owner_column
-        );
-        EXECUTE pg_catalog.format(
-            'CREATE POLICY ambit_delete ON %s FOR DELETE USING (ambit.is_owner(%I))',
-            v_tbl, p_owner_column
-        );
-    ELSE
-        -- Automatically maintain indexed _ambit_tin column + compact GiST index
-        -- so standard SQL / ORM / PostgREST queries get caller-aware indexed RLS
-        -- without declaring per-sort-order Ambit indexes.
-        EXECUTE pg_catalog.format('ALTER TABLE %s ADD COLUMN IF NOT EXISTS _ambit_tin bigint', v_tbl);
-        EXECUTE pg_catalog.format(
-            'UPDATE %s AS t SET _ambit_tin = r.tin '
-            'FROM ambit.resources r '
-            'WHERE r.id = t.%I AND t._ambit_tin IS DISTINCT FROM r.tin',
-            v_tbl, p_resource_column
-        );
-        EXECUTE pg_catalog.format(
-            'CREATE INDEX IF NOT EXISTS %I ON %s USING gist (_ambit_tin ambit.ambit_tin_ops)',
-            v_tin_idx, v_tbl
-        );
+        IF p_owner_column IS NOT NULL THEN
+            EXECUTE pg_catalog.format(
+                'CREATE POLICY ambit_select ON %s FOR SELECT USING (ambit.is_owner(%I))',
+                v_tbl, p_owner_column
+            );
+            EXECUTE pg_catalog.format(
+                'CREATE POLICY ambit_insert ON %s FOR INSERT WITH CHECK (ambit.is_owner(%I))',
+                v_tbl, p_owner_column
+            );
+            EXECUTE pg_catalog.format(
+                'CREATE POLICY ambit_update ON %s FOR UPDATE USING (ambit.is_owner(%I)) WITH CHECK (ambit.is_owner(%I))',
+                v_tbl, p_owner_column, p_owner_column
+            );
+            EXECUTE pg_catalog.format(
+                'CREATE POLICY ambit_delete ON %s FOR DELETE USING (ambit.is_owner(%I))',
+                v_tbl, p_owner_column
+            );
+        ELSE
+            -- Automatically maintain indexed _ambit_tin column + compact GiST index
+            -- so standard SQL / ORM / PostgREST queries get caller-aware indexed RLS
+            -- without declaring per-sort-order Ambit indexes.
+            EXECUTE pg_catalog.format('ALTER TABLE %s ADD COLUMN IF NOT EXISTS _ambit_tin bigint', v_tbl);
+            EXECUTE pg_catalog.format('SELECT EXISTS (SELECT 1 FROM %s LIMIT 1)', v_tbl) INTO v_has_rows;
+            IF v_has_rows THEN
+                PERFORM ambit_sys.set_refreshing_keys(true);
+                EXECUTE pg_catalog.format(
+                    'UPDATE %s AS t SET _ambit_tin = r.tin '
+                    'FROM ambit.resources r '
+                    'WHERE r.id = t.%I AND t._ambit_tin IS DISTINCT FROM r.tin',
+                    v_tbl, p_resource_column
+                );
+                PERFORM ambit_sys.set_refreshing_keys(false);
+            END IF;
+            EXECUTE pg_catalog.format(
+                'CREATE INDEX IF NOT EXISTS %I ON %s USING gist (_ambit_tin ambit.ambit_tin_ops)',
+                v_tin_idx, v_tbl
+            );
+
+            EXECUTE pg_catalog.format(
+                'CREATE POLICY ambit_select ON %s FOR SELECT USING (_ambit_tin OPERATOR(public.<@) ambit.auth_query(%L))',
+                v_tbl, p_select_permission
+            );
+            EXECUTE pg_catalog.format(
+                'CREATE POLICY ambit_insert ON %s FOR INSERT WITH CHECK (true)',
+                v_tbl
+            );
+            EXECUTE pg_catalog.format(
+                'CREATE POLICY ambit_update ON %s FOR UPDATE USING (_ambit_tin OPERATOR(public.<@) ambit.auth_query(%L)) WITH CHECK (true)',
+                v_tbl, p_select_permission
+            );
+            EXECUTE pg_catalog.format(
+                'CREATE POLICY ambit_delete ON %s FOR DELETE USING (_ambit_tin OPERATOR(public.<@) ambit.auth_query(%L))',
+                v_tbl, p_select_permission
+            );
+        END IF;
+
+        -- Idempotently attach BEFORE triggers (prefixed a_ so they fire before key triggers)
+        -- and AFTER DELETE cleanup trigger (prefixed z_ so it fires after RI_ConstraintTrigger cascades)
+        EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS a_ambit_enforce_insert ON %s', v_tbl);
+        EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS a_ambit_enforce_update ON %s', v_tbl);
+        EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS a_ambit_enforce_delete ON %s', v_tbl);
+        EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS z_ambit_cleanup_delete ON %s', v_tbl);
 
         EXECUTE pg_catalog.format(
-            'CREATE POLICY ambit_select ON %s FOR SELECT USING (_ambit_tin OPERATOR(public.<@) ambit.auth_query(%L))',
-            v_tbl, p_select_permission
-        );
-        EXECUTE pg_catalog.format(
-            'CREATE POLICY ambit_insert ON %s FOR INSERT WITH CHECK (true)',
+            'CREATE TRIGGER a_ambit_enforce_insert BEFORE INSERT ON %s FOR EACH ROW EXECUTE FUNCTION ambit_sys.enforce_insert()',
             v_tbl
         );
         EXECUTE pg_catalog.format(
-            'CREATE POLICY ambit_update ON %s FOR UPDATE USING (_ambit_tin OPERATOR(public.<@) ambit.auth_query(%L)) WITH CHECK (true)',
-            v_tbl, p_select_permission
-        );
-        EXECUTE pg_catalog.format(
-            'CREATE POLICY ambit_delete ON %s FOR DELETE USING (_ambit_tin OPERATOR(public.<@) ambit.auth_query(%L))',
-            v_tbl, p_select_permission
-        );
-    END IF;
-
-    -- Idempotently attach BEFORE triggers (prefixed a_ so they fire before key triggers)
-    -- and AFTER DELETE cleanup trigger (prefixed z_ so it fires after RI_ConstraintTrigger cascades)
-    EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS a_ambit_enforce_insert ON %s', v_tbl);
-    EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS a_ambit_enforce_update ON %s', v_tbl);
-    EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS a_ambit_enforce_delete ON %s', v_tbl);
-    EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS z_ambit_cleanup_delete ON %s', v_tbl);
-
-    EXECUTE pg_catalog.format(
-        'CREATE TRIGGER a_ambit_enforce_insert BEFORE INSERT ON %s FOR EACH ROW EXECUTE FUNCTION ambit_sys.enforce_insert()',
-        v_tbl
-    );
-    EXECUTE pg_catalog.format(
-        'CREATE TRIGGER a_ambit_enforce_update BEFORE UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION ambit_sys.enforce_update()',
-        v_tbl
-    );
-    EXECUTE pg_catalog.format(
-        'CREATE TRIGGER a_ambit_enforce_delete BEFORE DELETE ON %s FOR EACH ROW EXECUTE FUNCTION ambit_sys.enforce_delete()',
-        v_tbl
-    );
-    IF p_owner_column IS NULL AND p_owns_resource THEN
-        EXECUTE pg_catalog.format(
-            'CREATE TRIGGER z_ambit_cleanup_delete AFTER DELETE ON %s FOR EACH ROW EXECUTE FUNCTION ambit_sys.enforce_delete_after()',
+            'CREATE TRIGGER a_ambit_enforce_update BEFORE UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION ambit_sys.enforce_update()',
             v_tbl
         );
-    END IF;
+        EXECUTE pg_catalog.format(
+            'CREATE TRIGGER a_ambit_enforce_delete BEFORE DELETE ON %s FOR EACH ROW EXECUTE FUNCTION ambit_sys.enforce_delete()',
+            v_tbl
+        );
+        IF p_owner_column IS NULL AND p_owns_resource THEN
+            EXECUTE pg_catalog.format(
+                'CREATE TRIGGER z_ambit_cleanup_delete AFTER DELETE ON %s FOR EACH ROW EXECUTE FUNCTION ambit_sys.enforce_delete_after()',
+                v_tbl
+            );
+        END IF;
 
-    IF COALESCE(p_grant_delegates, true) THEN
-        PERFORM ambit.grant_delegate_access(p_table);
-    END IF;
+        IF COALESCE(p_grant_delegates, true) THEN
+            PERFORM ambit.grant_delegate_access(p_table);
+        END IF;
+
+        PERFORM ambit_sys.set_in_index_sync(false);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM ambit_sys.set_refreshing_keys(false);
+        PERFORM ambit_sys.set_in_index_sync(false);
+        RAISE;
+    END;
 
     IF p_owner_column IS NULL THEN
         PERFORM ambit_sys.sync_table_btree_indexes(p_table);
     END IF;
+
+    -- Enable & Force Row Level Security unconditionally AFTER _ambit_tin and _ambit_ck_* backfill finishes
+    PERFORM ambit_sys.set_in_index_sync(true);
+    BEGIN
+        EXECUTE pg_catalog.format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', v_tbl);
+        EXECUTE pg_catalog.format('ALTER TABLE %s FORCE ROW LEVEL SECURITY', v_tbl);
+        PERFORM ambit_sys.set_in_index_sync(false);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM ambit_sys.set_in_index_sync(false);
+        RAISE;
+    END;
 
     UPDATE ambit_sys.state SET policy_version = policy_version + 1;
 END;
@@ -1594,17 +1632,20 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, ambit, ambit_sys
 AS $$
 DECLARE
-    v_tbl      text := p_table::text;
-    v_schema   text;
-    v_res_col  text := 'resource_id';
-    v_key_col  text := '_ambit_k_' || p_index_name;
-    v_safe_idx text := pg_catalog.regexp_replace(p_index_name, '[^a-zA-Z0-9_]', '_', 'g');
-    v_fn_ident text := 'maint_key_' || p_table::oid::text || '_' || v_safe_idx;
-    v_trig     text := 'z_ambit_key_' || p_index_name;
-    v_is_ident boolean;
+    v_tbl           text := p_table::text;
+    v_schema        text;
+    v_res_col       text := 'resource_id';
+    v_key_col       text := '_ambit_k_' || p_index_name;
+    v_safe_idx      text := pg_catalog.regexp_replace(p_index_name, '[^a-zA-Z0-9_]', '_', 'g');
+    v_fn_ident      text := 'maint_key_' || p_table::oid::text || '_' || v_safe_idx;
+    v_trig          text := 'z_ambit_key_' || p_index_name;
+    v_is_ident      boolean;
+    v_had_rls       boolean := false;
+    v_had_force_rls boolean := false;
+    v_has_rows      boolean := false;
 BEGIN
-    SELECT n.nspname
-    INTO v_schema
+    SELECT n.nspname, c.relrowsecurity, c.relforcerowsecurity
+    INTO v_schema, v_had_rls, v_had_force_rls
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE c.oid = p_table;
@@ -1618,25 +1659,53 @@ BEGIN
         v_res_col := 'resource_id';
     END IF;
 
-    -- Add internal key column
-    EXECUTE pg_catalog.format('ALTER TABLE %s ADD COLUMN IF NOT EXISTS %I ambit.ambit_key', v_tbl, v_key_col);
+    PERFORM ambit_sys.set_in_index_sync(true);
+    BEGIN
+        IF COALESCE(v_had_force_rls, false) THEN
+            EXECUTE pg_catalog.format('ALTER TABLE %s NO FORCE ROW LEVEL SECURITY', v_tbl);
+        END IF;
+        IF COALESCE(v_had_rls, false) THEN
+            EXECUTE pg_catalog.format('ALTER TABLE %s DISABLE ROW LEVEL SECURITY', v_tbl);
+        END IF;
 
-    -- Bulk populate key column using single recursive CTE + fast zero-SPI pack_key()
-    EXECUTE pg_catalog.format(
-        'WITH RECURSIVE _ambit_tree(_res_id, _tin, _anc_tins) AS ( '
-        '  SELECT r.id, r.tin, ARRAY[r.tin] '
-        '  FROM ambit.resources r WHERE r.parent_id IS NULL '
-        '  UNION ALL '
-        '  SELECT c.id, c.tin, (ARRAY[c.tin] || t._anc_tins)[1:16] '
-        '  FROM ambit.resources c '
-        '  JOIN _ambit_tree t ON c.parent_id = t._res_id '
-        ') '
-        'UPDATE %s AS tbl '
-        'SET %I = ambit_sys.pack_key(COALESCE(ambit.to_sort_val(%s), 0.0::double precision), COALESCE(ambit.to_tie_val(tbl.%I), 0::bigint), _ambit_tree._tin, _ambit_tree._anc_tins) '
-        'FROM _ambit_tree '
-        'WHERE _ambit_tree._res_id = tbl.%I',
-        v_tbl, v_key_col, p_sort_expr, p_tie_col, v_res_col
-    );
+        -- Add internal key column
+        EXECUTE pg_catalog.format('ALTER TABLE %s ADD COLUMN IF NOT EXISTS %I ambit.ambit_key', v_tbl, v_key_col);
+
+        -- Bulk populate key column using single recursive CTE + fast zero-SPI pack_key() (skip if 0 rows)
+        EXECUTE pg_catalog.format('SELECT EXISTS (SELECT 1 FROM %s LIMIT 1)', v_tbl) INTO v_has_rows;
+        IF v_has_rows THEN
+            PERFORM ambit_sys.set_refreshing_keys(true);
+            EXECUTE pg_catalog.format(
+                'WITH RECURSIVE _ambit_tree(_res_id, _tin, _anc_tins) AS ( '
+                '  SELECT r.id, r.tin, ARRAY[r.tin] '
+                '  FROM ambit.resources r WHERE r.parent_id IS NULL '
+                '  UNION ALL '
+                '  SELECT c.id, c.tin, (ARRAY[c.tin] || t._anc_tins)[1:16] '
+                '  FROM ambit.resources c '
+                '  JOIN _ambit_tree t ON c.parent_id = t._res_id '
+                ') '
+                'UPDATE %s AS tbl '
+                'SET %I = ambit_sys.pack_key(COALESCE(ambit.to_sort_val(%s), 0.0::double precision), COALESCE(ambit.to_tie_val(tbl.%I), 0::bigint), _ambit_tree._tin, _ambit_tree._anc_tins) '
+                'FROM _ambit_tree '
+                'WHERE _ambit_tree._res_id = tbl.%I',
+                v_tbl, v_key_col, p_sort_expr, p_tie_col, v_res_col
+            );
+            PERFORM ambit_sys.set_refreshing_keys(false);
+        END IF;
+
+        IF COALESCE(v_had_rls, false) THEN
+            EXECUTE pg_catalog.format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', v_tbl);
+        END IF;
+        IF COALESCE(v_had_force_rls, false) THEN
+            EXECUTE pg_catalog.format('ALTER TABLE %s FORCE ROW LEVEL SECURITY', v_tbl);
+        END IF;
+
+        PERFORM ambit_sys.set_in_index_sync(false);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM ambit_sys.set_refreshing_keys(false);
+        PERFORM ambit_sys.set_in_index_sync(false);
+        RAISE;
+    END;
 
     -- Create hardened SECURITY DEFINER maintenance trigger (pinned search_path, %I identifier)
     v_is_ident := (p_sort_expr ~ '^[a-z_][a-z0-9_]*$');
@@ -1719,31 +1788,36 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, ambit, ambit_sys
 AS $$
 DECLARE
-    v_tbl        text;
-    v_schema     text;
-    v_relname    text;
-    v_res_col    text;
-    v_pk_attnum  smallint;
-    v_pk_coll    oid;
-    v_stale      record;
-    v_bt         record;
-    v_atts       smallint[];
-    v_colls      oid[];
-    v_descs      boolean[];
-    v_nfirst     boolean[];
-    v_all_ok     boolean;
-    v_last_desc  boolean;
-    v_idx_name   text;
-    v_key_col    text;
-    v_gist_oid   oid;
-    v_up_to_date boolean;
+    v_tbl              text;
+    v_schema           text;
+    v_relname          text;
+    v_res_col          text;
+    v_pk_attnum        smallint;
+    v_pk_coll          oid;
+    v_stale            record;
+    v_bt               record;
+    v_atts             smallint[];
+    v_colls            oid[];
+    v_descs            boolean[];
+    v_nfirst           boolean[];
+    v_all_ok           boolean;
+    v_last_desc        boolean;
+    v_idx_name         text;
+    v_key_col          text;
+    v_gist_oid         oid;
+    v_up_to_date       boolean;
+    v_had_rls          boolean := false;
+    v_had_force_rls    boolean := false;
+    v_rls_disabled     boolean := false;
+    v_has_rows_checked boolean := false;
+    v_has_rows         boolean := false;
 BEGIN
     IF ambit_sys.is_in_index_sync() THEN
         RETURN;
     END IF;
 
-    SELECT n.nspname, c.relname
-    INTO v_schema, v_relname
+    SELECT n.nspname, c.relname, c.relrowsecurity, c.relforcerowsecurity
+    INTO v_schema, v_relname, v_had_rls, v_had_force_rls
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE c.oid = p_table AND c.relkind = 'r';
@@ -1910,25 +1984,42 @@ BEGIN
                 CONTINUE;
             END IF;
 
+            IF NOT v_rls_disabled THEN
+                IF COALESCE(v_had_force_rls, false) THEN
+                    EXECUTE pg_catalog.format('ALTER TABLE %s NO FORCE ROW LEVEL SECURITY', v_tbl);
+                END IF;
+                IF COALESCE(v_had_rls, false) THEN
+                    EXECUTE pg_catalog.format('ALTER TABLE %s DISABLE ROW LEVEL SECURITY', v_tbl);
+                END IF;
+                v_rls_disabled := true;
+            END IF;
+
+            IF NOT v_has_rows_checked THEN
+                EXECUTE pg_catalog.format('SELECT EXISTS (SELECT 1 FROM %s LIMIT 1)', v_tbl) INTO v_has_rows;
+                v_has_rows_checked := true;
+            END IF;
+
             EXECUTE pg_catalog.format('ALTER TABLE %s ADD COLUMN IF NOT EXISTS %I ambit.ambit_ckey', v_tbl, v_key_col);
 
-            PERFORM ambit_sys.set_refreshing_keys(true);
-            EXECUTE pg_catalog.format(
-                'WITH RECURSIVE _ambit_tree(_res_id, _tin, _anc_tins) AS ( '
-                '  SELECT r.id, r.tin, ARRAY[r.tin] '
-                '  FROM ambit.resources r WHERE r.parent_id IS NULL '
-                '  UNION ALL '
-                '  SELECT c.id, c.tin, (ARRAY[c.tin] || t._anc_tins)[1:16] '
-                '  FROM ambit.resources c '
-                '  JOIN _ambit_tree t ON c.parent_id = t._res_id '
-                ') '
-                'UPDATE %s AS tbl '
-                'SET %I = ambit_sys.build_row_ckey(tbl, $1, $2, $3, $4, _ambit_tree._tin, _ambit_tree._anc_tins) '
-                'FROM _ambit_tree '
-                'WHERE _ambit_tree._res_id = tbl.%I',
-                v_tbl, v_key_col, v_res_col
-            ) USING v_atts, v_colls, v_descs, v_nfirst;
-            PERFORM ambit_sys.set_refreshing_keys(false);
+            IF v_has_rows THEN
+                PERFORM ambit_sys.set_refreshing_keys(true);
+                EXECUTE pg_catalog.format(
+                    'WITH RECURSIVE _ambit_tree(_res_id, _tin, _anc_tins) AS ( '
+                    '  SELECT r.id, r.tin, ARRAY[r.tin] '
+                    '  FROM ambit.resources r WHERE r.parent_id IS NULL '
+                    '  UNION ALL '
+                    '  SELECT c.id, c.tin, (ARRAY[c.tin] || t._anc_tins)[1:16] '
+                    '  FROM ambit.resources c '
+                    '  JOIN _ambit_tree t ON c.parent_id = t._res_id '
+                    ') '
+                    'UPDATE %s AS tbl '
+                    'SET %I = ambit_sys.build_row_ckey(tbl, $1, $2, $3, $4, _ambit_tree._tin, _ambit_tree._anc_tins) '
+                    'FROM _ambit_tree '
+                    'WHERE _ambit_tree._res_id = tbl.%I',
+                    v_tbl, v_key_col, v_res_col
+                ) USING v_atts, v_colls, v_descs, v_nfirst;
+                PERFORM ambit_sys.set_refreshing_keys(false);
+            END IF;
 
             EXECUTE pg_catalog.format('DROP INDEX IF EXISTS %I.%I', v_schema, v_idx_name);
             EXECUTE pg_catalog.format(
@@ -1969,6 +2060,16 @@ BEGIN
             );
         END IF;
 
+        IF v_rls_disabled THEN
+            IF COALESCE(v_had_rls, false) THEN
+                EXECUTE pg_catalog.format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', v_tbl);
+            END IF;
+            IF COALESCE(v_had_force_rls, false) THEN
+                EXECUTE pg_catalog.format('ALTER TABLE %s FORCE ROW LEVEL SECURITY', v_tbl);
+            END IF;
+            v_rls_disabled := false;
+        END IF;
+
         PERFORM ambit_sys.set_in_index_sync(false);
         PERFORM ambit_sys.invalidate_caches();
     EXCEPTION WHEN OTHERS THEN
@@ -1993,11 +2094,19 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, ambit, ambit_sys
 AS $$
 DECLARE
-    v_tbl     text := p_table::text;
-    v_tin_idx text := '_ambit_tin_' || p_table::oid::text || '_idx';
-    v_res_col text := COALESCE(NULLIF(p_resource_column, ''), 'resource_id');
+    v_tbl           text := p_table::text;
+    v_tin_idx       text := '_ambit_tin_' || p_table::oid::text || '_idx';
+    v_res_col       text := COALESCE(NULLIF(p_resource_column, ''), 'resource_id');
+    v_had_rls       boolean := false;
+    v_had_force_rls boolean := false;
+    v_has_rows      boolean := false;
 BEGIN
     PERFORM ambit_sys.require_admin('ambit.index_table');
+
+    SELECT c.relrowsecurity, c.relforcerowsecurity
+    INTO v_had_rls, v_had_force_rls
+    FROM pg_catalog.pg_class c
+    WHERE c.oid = p_table;
 
     IF p_resource_type IS NOT NULL AND p_resource_type <> '' THEN
         INSERT INTO ambit.resource_types (id, allowed_parents)
@@ -2022,16 +2131,26 @@ BEGIN
 
     PERFORM ambit_sys.set_in_index_sync(true);
     BEGIN
+        IF COALESCE(v_had_force_rls, false) THEN
+            EXECUTE pg_catalog.format('ALTER TABLE %s NO FORCE ROW LEVEL SECURITY', v_tbl);
+        END IF;
+        IF COALESCE(v_had_rls, false) THEN
+            EXECUTE pg_catalog.format('ALTER TABLE %s DISABLE ROW LEVEL SECURITY', v_tbl);
+        END IF;
+
         EXECUTE pg_catalog.format('ALTER TABLE %s ADD COLUMN IF NOT EXISTS _ambit_tin bigint', v_tbl);
 
-        PERFORM ambit_sys.set_refreshing_keys(true);
-        EXECUTE pg_catalog.format(
-            'UPDATE %s AS t SET _ambit_tin = r.tin '
-            'FROM ambit.resources r '
-            'WHERE r.id = t.%I AND t._ambit_tin IS DISTINCT FROM r.tin',
-            v_tbl, v_res_col
-        );
-        PERFORM ambit_sys.set_refreshing_keys(false);
+        EXECUTE pg_catalog.format('SELECT EXISTS (SELECT 1 FROM %s LIMIT 1)', v_tbl) INTO v_has_rows;
+        IF v_has_rows THEN
+            PERFORM ambit_sys.set_refreshing_keys(true);
+            EXECUTE pg_catalog.format(
+                'UPDATE %s AS t SET _ambit_tin = r.tin '
+                'FROM ambit.resources r '
+                'WHERE r.id = t.%I AND t._ambit_tin IS DISTINCT FROM r.tin',
+                v_tbl, v_res_col
+            );
+            PERFORM ambit_sys.set_refreshing_keys(false);
+        END IF;
 
         EXECUTE pg_catalog.format(
             'CREATE INDEX IF NOT EXISTS %I ON %s USING gist (_ambit_tin ambit.ambit_tin_ops)',
@@ -2050,6 +2169,13 @@ BEGIN
                 'CREATE TRIGGER z_ambit_indexed_cleanup_delete AFTER DELETE ON %s FOR EACH ROW EXECUTE FUNCTION ambit_sys.maint_indexed_delete_after()',
                 v_tbl
             );
+        END IF;
+
+        IF COALESCE(v_had_rls, false) THEN
+            EXECUTE pg_catalog.format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', v_tbl);
+        END IF;
+        IF COALESCE(v_had_force_rls, false) THEN
+            EXECUTE pg_catalog.format('ALTER TABLE %s FORCE ROW LEVEL SECURITY', v_tbl);
         END IF;
 
         PERFORM ambit_sys.set_in_index_sync(false);
@@ -2078,6 +2204,10 @@ BEGIN
     END IF;
 
     IF pg_catalog.to_regclass('ambit_sys.ckey_indexes') IS NULL THEN
+        RETURN;
+    END IF;
+
+    IF NOT pg_catalog.has_table_privilege('ambit_sys.ckey_indexes', 'SELECT, INSERT, UPDATE, DELETE') THEN
         RETURN;
     END IF;
 
@@ -2918,3 +3048,4 @@ GRANT EXECUTE ON FUNCTION ambit_sys.enforce_delete_after() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION ambit_sys.maint_indexed_table() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION ambit_sys.maint_indexed_delete_after() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION ambit_sys.maint_ckeys_trigger() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION ambit_sys.is_in_index_sync() TO PUBLIC;

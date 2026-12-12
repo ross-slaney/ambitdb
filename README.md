@@ -1,10 +1,10 @@
-# AmbitDB (`v0.6.0`)
+# AmbitDB (`v0.7.0`)
 
 **AmbitDB** is PostgreSQL 17 with native hierarchical fine-grained authorization (**`pg_ambit 1.3`**, written in C11) compiled in and preloaded.
 
 You run AmbitDB **as your application's primary PostgreSQL database**—not as an external authorization sidecar. Your domain tables (`organizations`, `projects`, `tasks`, `products`, `pgvector` embeddings) and your hierarchical permission graph (`ambit.*`) live in the exact same PostgreSQL database, commit in the exact same ACID transactions, and share single-copy **Subtree-Aware Sort+Bloom indexes** that return authorized, sorted pages from 1,000,000+ rows in **~1 ms**.
 
-- **100% authentication-provider agnostic:** AmbitDB handles *authorization* (`AuthZ`), not login screens or password storage. Pass verified subject IDs from **Auth0, Clerk, Microsoft Entra ID, WorkOS, Okta, ASP.NET Core Identity, custom OIDC/JWTs, or SqlOS**.
+- **100% authentication-provider agnostic:** AmbitDB handles *authorization* (`AuthZ`), not login screens or password storage. Pass verified subject IDs from **Auth0, Clerk, Microsoft Entra ID, WorkOS, Okta, ASP.NET Core Identity, custom OIDC/JWTs, or SqlOS** (when pairing with SqlOS for OAuth/SSO/SCIM AuthN, set `options.Fga.Enabled = false` in SqlOS and let AmbitDB power all hierarchical AuthZ and ~1 ms sorted queries).
 - **Zero shadow tables, zero synthetic index explosion:** Declare standard SQL `CREATE INDEX` (or EF Core `HasIndex(...)`) on your tables. `pg_ambit` automatically mirrors them into single-copy Subtree-Aware Sort+Bloom GiST indexes (`146.8 MB` at 1M rows vs. `706 MB` for ancestor shadow projections) and keeps them synced across future `CREATE INDEX` / `DROP INDEX` migrations via a DDL `EventTrigger`.
 - **Plain, unmodified SQL:** Developers and ORMs write normal `ORDER BY ... LIMIT P` queries—zero custom GiST operators (`@>` / `<->`) in application code. `pg_ambit`'s C planner hook (`CustomScan` `AmbitSubtreeIndexScan`) intercepts authorized sorted queries automatically.
 
@@ -31,11 +31,11 @@ AmbitDB's C engine (`64`-bit Euler tour interval algebra + `64`-byte composite `
 
 ```bash
 # Pull or build AmbitDB locally (PostgreSQL 17 + pg_ambit 1.3 preloaded)
-docker build -t ambitdb:v060 .
+docker pull ghcr.io/ross-slaney/ambitdb:0.7.0
 docker run -d --name ambitdb \
   -e POSTGRES_PASSWORD=postgres \
   -p 5432:5432 \
-  ambitdb:v060
+  ghcr.io/ross-slaney/ambitdb:0.7.0
 ```
 
 Every cluster initializes an `ambit_template` database with `pg_ambit` pre-installed so test suites can spin up isolated databases in `<300 ms` via `CREATE DATABASE app_test TEMPLATE ambit_template`.
@@ -49,17 +49,33 @@ In Track 1, your backend connects with **one normal `CONNECTION_STRING`**. Every
 - **Automatic group expansion in C (~50 µs, 1 round-trip):** Passing `principalId` to `ambit.visible(...)` or `ambit.allows(...)` expands `principalId` + all active nested groups in `ambit.group_members`, unions active time-valid grants (`valid_from` / `valid_until`), and subtracts deactivated resource subtrees (`is_active = false`) inside C before driving `AmbitSubtreeIndexScan`.
 - **Zero IdP user-sync webhooks:** `ambit.grant_role` and `ambit.add_group_member` automatically ensure referenced principal and group rows exist (`ON CONFLICT DO NOTHING`), so you can pass Auth0 / Clerk / Entra subject IDs directly on first grant.
 
-### `.NET 10` & Entity Framework Core (`AmbitDb.EntityFrameworkCore` `0.6.0`)
+### `.NET 10` & Entity Framework Core (`AmbitDb.EntityFrameworkCore` `0.7.0`)
 
 ```csharp
 using AmbitDb.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 
-// 1. Standard Npgsql pool — one normal connection string, zero set_principal interceptor
+// 1. Implement IAmbitResourceEntity — EF Core SaveChangesAsync automatically syncs Added,
+//    Modified (rename / reparenting Euler rebalance!), and Deleted resources in topological order!
+public sealed class Checklist : IAmbitResourceEntity
+{
+    public string Id { get; set; } = string.Empty;
+    public string OrganizationId { get; set; } = string.Empty;
+    public string ResourceId { get; set; } = string.Empty;
+    public string Title { get; set; } = string.Empty;
+    public ChecklistStatus Status { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public string ResourceType => "checklist";
+    public string? ParentResourceId => $"org::{OrganizationId}";
+    public string ResourceName => Title;
+}
+
+// 2. Standard Npgsql pool — works identically with Auth0, Clerk, Entra ID, or SqlOS (options.Fga.Enabled = false)
 builder.Services.AddDbContext<AppDbContext>(db =>
     db.UseNpgsql(connectionString).UseAmbitDb());
 
-// 2. Declare ordinary EF Core indexes + mark entity as an Ambit resource table
+// 3. Declare ordinary EF Core indexes + mark entity as an Ambit resource table
 protected override void OnModelCreating(ModelBuilder model)
 {
     model.AddAmbitCatalog();
@@ -67,37 +83,54 @@ protected override void OnModelCreating(ModelBuilder model)
     model.Entity<Checklist>(c =>
     {
         c.HasIndex(x => new { x.Status, x.CreatedAt, x.Id }).IsDescending(true, true, true);
-        c.HasAmbitResource(
-            resourceColumn: x => x.ResourceId,
-            resourceType: "checklist",
-            ownsResource: false,
-            parentColumn: x => x.OrganizationId);
+        c.HasAmbitResource(x => x.ResourceId, resourceType: "checklist", allowedParents: ["org"]);
     });
 }
 
-// 3. Stateless point check, LINQ queries on ambit.*, and atomic SaveChangesAsync staging
-if (!await db.AllowsAsync(caller.PrincipalId, "CHECKLIST_ASSIGN", checklist.ResourceId, ct))
-    return Results.Forbid();
+// 4. Fluent idempotent startup seeding (resource types, typed permissions, roles, root resource, & indexes)
+await db.SeedAmbitAsync(seed =>
+{
+    seed.ResourceType("root").ResourceType("org", ["root"]).ResourceType("checklist", ["org"]);
+    seed.Permission("CHECKLIST_VIEW", resourceType: "checklist")
+        .Permission("CHECKLIST_ASSIGN", resourceType: "checklist");
+    seed.Role("checklist_assignee", "Checklist Assignee").Can("CHECKLIST_VIEW");
+    seed.EnsureRootResource("root", "root", "Global Root");
+});
 
-var existingGrants = await db.AmbitGrants()
-    .Where(g => g.ResourceId == checklist.ResourceId)
-    .ToListAsync(ct);
+// 5. Stateless point checks, capability checks, rich access traces & atomic SaveChangesAsync staging
+if (!await db.AllowsAsync(caller.PrincipalId, "CHECKLIST_ASSIGN", checklist.ResourceId, ct))
+{
+    var trace = await db.TraceAccessAsync(caller.PrincipalId, "CHECKLIST_ASSIGN", checklist.ResourceId, ct);
+    // trace.DenialReason, trace.EffectiveGroups, trace.AncestorChain, trace.MatchingGrants
+    return Results.Forbid();
+}
 
 db.AddGroupMember("grp::squad_kitchen", assigneeId);
 var staged = db.GrantRole("grp::squad_kitchen", checklist.ResourceId, "checklist_assignee");
 staged.ValidUntil = DateTimeOffset.UtcNow.AddDays(30);
-await db.SaveChangesAsync(ct); // Commits domain changes + grants in one ACID transaction
+await db.SaveChangesAsync(ct); // Commits domain entities + resource tree + grants in one ACID transaction
 
-// 4. ~1 ms authorized sorted keyset pagination via AmbitSubtreeIndexScan
+// 6. ~1 ms authorized sorted keyset pagination via AmbitSubtreeIndexScan
 var page = await db.Checklists
     .AsNoTracking()
     .Where(x => x.Status == ChecklistStatus.InProgress)
     .OrderByDescending(x => x.CreatedAt)
     .ThenByDescending(x => x.Id)
     .ToAmbitPageAsync(caller.PrincipalId, "CHECKLIST_VIEW", pageSize: 20, cursor, ct);
+
+// 7. Mount the embedded zero-CDN, CSP-nonce /ambit console (Development-only by default; iframe-ready)
+app.MapAmbitDashboard<AppDbContext>("/ambit", opts =>
+{
+    opts.Title = "AmbitDB Security Console";
+    opts.FrameAncestors = "'self'";
+    opts.AuthorizationCallback = async http =>
+        http.User.Identity?.IsAuthenticated == true &&
+        await http.RequestServices.GetRequiredService<AppDbContext>()
+            .HasCapabilityAsync(http.User.FindFirst("sub")!.Value, "ADMIN_ACCESS", "root", http.RequestAborted);
+});
 ```
 
-### Python (`sdks/python` — `ambitdb` `0.6.0` for `psycopg` v3)
+### Python (`sdks/python` — `ambitdb` `0.7.0` for `psycopg` v3)
 
 ```python
 import ambitdb as ambit
@@ -131,7 +164,7 @@ async with pool.connection() as conn:
 page = ambit.slice_keyset_page(rows, 20, lambda r: {"created_at": str(r[4]), "id": r[0]})
 ```
 
-### TypeScript (`sdks/typescript` — `@ambitdb/client` `0.6.0` for `node-postgres`)
+### TypeScript (`sdks/typescript` — `@ambitdb/client` `0.7.0` for `node-postgres`)
 
 ```ts
 import { Pool } from "pg";
@@ -280,9 +313,9 @@ Measured on PostgreSQL 17.12 (`ambitdb:v060`, Apple M1 Max, `shared_buffers=512M
 ## Repository Layout & Running Tests
 
 - [`pg_ambit/`](pg_ambit) — PostgreSQL 17 C11 extension (`pg_ambit 1.3`), live `1.0 → 1.3` upgrade scripts, and security/planner test suite ([`pg_ambit/tests/run_tests.sh`](pg_ambit/tests/run_tests.sh)).
-- [`sdks/dotnet/AmbitDb.EntityFrameworkCore/`](sdks/dotnet/AmbitDb.EntityFrameworkCore) — `.NET 10` EF Core `0.6.0` package (`UseAmbitDb`, `HasAmbitResource`, `AddAmbitCatalog`, `AllowsAsync`, `ToAmbitPageAsync`, `CreatePrincipalLoginAsync`).
-- [`sdks/python/`](sdks/python) — Python `ambitdb` `0.6.0` client for `psycopg` v3 (sync & async pools).
-- [`sdks/typescript/`](sdks/typescript) — TypeScript `@ambitdb/client` `0.6.0` package for `node-postgres` (`pg`).
+- [`sdks/dotnet/AmbitDb.EntityFrameworkCore/`](sdks/dotnet/AmbitDb.EntityFrameworkCore) — `.NET 10` EF Core `0.7.0` package (`IAmbitResourceEntity`, `SeedAmbitAsync`, `TraceAccessAsync`, `HasCapabilityAsync`, `UpsertRoleAsync`, `MapAmbitDashboard`, `ToAmbitPageAsync`, `CreatePrincipalLoginAsync`).
+- [`sdks/python/`](sdks/python) — Python `ambitdb` `0.7.0` client for `psycopg` v3 (sync & async pools).
+- [`sdks/typescript/`](sdks/typescript) — TypeScript `@ambitdb/client` `0.7.0` package for `node-postgres` (`pg`).
 - [`examples/retail-dotnet/`](examples/retail-dotnet) — `.NET 10` Minimal API showcasing Track 1 stateless backend queries + Track 2A per-principal Postgres connection strings.
 - [`examples/fastapi-react/`](examples/fastapi-react) — Python FastAPI + React application in Track 1 stateless mode.
 - [`examples/todo-react/`](examples/todo-react) — Zero-backend React + Stock PostgREST + OIDC application in Track 2B mode.
@@ -291,10 +324,10 @@ Measured on PostgreSQL 17.12 (`ambitdb:v060`, Apple M1 Max, `shared_buffers=512M
 
 ```bash
 # 1. Run pg_ambit 1.3 C extension security, planner & upgrade tests
-AMBIT_IMAGE=ambitdb:v060 bash pg_ambit/tests/run_tests.sh
+AMBIT_IMAGE=ambitdb:v070 bash pg_ambit/tests/run_tests.sh
 
 # 2. Run multi-axis plain-SQL benchmark suite (quick or full 1M mode)
-AMBIT_IMAGE=ambitdb:v060 bash benchmarks/run_suite.sh --mode quick --label dev --out /tmp/bench.json
+AMBIT_IMAGE=ambitdb:v070 bash benchmarks/run_suite.sh --mode quick --label dev --out /tmp/bench.json
 ```
 
 ---

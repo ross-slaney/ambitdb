@@ -82,7 +82,7 @@ jobs:
         run: |
           pip install -r requirements.txt
           pip install -e ../../../sdks/python
-          python -c "import ambitdb; assert ambitdb.__version__ == '0.6.0'"
+          python -c "import ambitdb; assert ambitdb.__version__ == '0.7.0'"
           ADMIN_SERVER_URL="postgresql://postgres@localhost:5432/postgres" pytest -v
 
       - name: Set up Node.js 22
