@@ -1,4 +1,4 @@
-# `ambitdb` (`0.6.0`)
+# `ambitdb` (`0.7.0`)
 
 Thin, typed Python client for **AmbitDB** (`pg_ambit 1.3+`) supporting both synchronous (`psycopg.Connection` / `ConnectionPool`) and asynchronous (`psycopg.AsyncConnection` / `AsyncConnectionPool`) `psycopg` v3 drivers with zero runtime bloat.
 

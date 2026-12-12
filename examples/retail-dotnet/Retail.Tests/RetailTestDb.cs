@@ -176,14 +176,12 @@ public sealed class RetailTestDb : IAsyncDisposable
         await using var db = CreateDbContext();
 
         // 6-level hierarchy: root -> division -> chain -> region -> store -> product
-        db.EnsureResource("root:1", "root", parentId: null, name: "Global Retail");
+        // ("root:1" was already seeded by SeedAmbitAsync; Store implements IAmbitResourceEntity so
+        //  adding Store entities automatically ensures store:1, store:2, store:3 in ambit.resources!)
         db.EnsureResource("div:north", "division", parentId: "root:1", name: "North America");
         db.EnsureResource("chain:fresh", "chain", parentId: "div:north", name: "FreshMart");
         db.EnsureResource("region:west", "region", parentId: "chain:fresh", name: "West Region");
         db.EnsureResource("region:east", "region", parentId: "chain:fresh", name: "East Region");
-        db.EnsureResource("store:1", "store", parentId: "region:west", name: "West Flagship");
-        db.EnsureResource("store:2", "store", parentId: "region:west", name: "West Express");
-        db.EnsureResource("store:3", "store", parentId: "region:east", name: "East Downtown");
 
         db.Stores.AddRange(
             new Store { Id = 1, ResourceId = "store:1", Name = "West Flagship", RegionCode = "WEST" },
@@ -326,6 +324,8 @@ public sealed class RetailTestDb : IAsyncDisposable
 
 public sealed class RetailPersonaClient(HttpClient http, JsonSerializerOptions jsonOptions)
 {
+    public HttpClient HttpClient => http;
+
     public async Task<List<Product>> GetProductsAsync(string? category = null, CancellationToken ct = default)
     {
         var url = string.IsNullOrWhiteSpace(category)

@@ -1,6 +1,6 @@
 services:
   db:
-    image: ${AMBIT_IMAGE:-ghcr.io/ross-slaney/ambitdb:0.6.0}
+    image: ${AMBIT_IMAGE:-ghcr.io/ross-slaney/ambitdb:0.7.0}
     environment:
       POSTGRES_DB: ambit_demo
       # Local demo only: avoids committing credentials. Use SCRAM-SHA-256 and TLS in production.

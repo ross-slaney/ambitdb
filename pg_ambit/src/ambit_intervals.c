@@ -8,6 +8,7 @@
 #include "access/htup_details.h"
 #include "access/stratnum.h"
 #include "access/table.h"
+#include "catalog/pg_collation.h"
 #include "catalog/pg_type.h"
 #include "commands/trigger.h"
 #include "utils/array.h"
@@ -904,6 +905,9 @@ ambit_lookup_resource_tin(const char *res_id, uint64 *out_tin)
                 PG_TRY();
                 {
                     ScanKeyInit(&skey, id_att, BTEqualStrategyNumber, F_TEXTEQ, PointerGetDatum(id_txt));
+                    skey.sk_collation = TupleDescAttr(RelationGetDescr(res_rel), id_att - 1)->attcollation;
+                    if (!OidIsValid(skey.sk_collation))
+                        skey.sk_collation = DEFAULT_COLLATION_OID;
                     sdesc = systable_beginscan(res_rel, pk_oid, true, snap, 1, &skey);
                     tup = systable_getnext(sdesc);
                     if (HeapTupleIsValid(tup))
@@ -1837,6 +1841,27 @@ ambit_assign_euler_dfs(const char *root_id, int64 range_lo, int64 range_hi)
 /* ============================================================================
  * Refresh registered GiST sort index columns when resources move or rebuild
  * ============================================================================ */
+static bool
+ambit_table_has_any_rows(const char *tbl_regclass_text)
+{
+    StringInfoData q;
+    int            ret;
+    bool           has_rows = true;
+
+    initStringInfo(&q);
+    appendStringInfo(&q, "SELECT EXISTS (SELECT 1 FROM %s LIMIT 1)", tbl_regclass_text);
+    ret = SPI_execute(q.data, true, 1);
+    if (ret == SPI_OK_SELECT && SPI_processed == 1)
+    {
+        bool  isnull = false;
+        Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+        if (!isnull)
+            has_rows = DatumGetBool(d);
+    }
+    pfree(q.data);
+    return has_rows;
+}
+
 void
 ambit_refresh_sort_indexes_for_subtree(uint64 sub_tin, uint64 sub_tout)
 {
@@ -1964,7 +1989,12 @@ ambit_refresh_sort_indexes_for_subtree(uint64 sub_tin, uint64 sub_tout)
                 for (i = 0; i < n_tin; i++)
                 {
                     StringInfoData tsql;
-                    const char    *skip_res = ambit_get_reparenting_res_id();
+                    const char    *skip_res;
+
+                    if (!ambit_table_has_any_rows(t_tbls[i]))
+                        continue;
+
+                    skip_res = ambit_get_reparenting_res_id();
                     initStringInfo(&tsql);
                     if (is_subtree)
                     {
@@ -2079,8 +2109,14 @@ ambit_refresh_sort_indexes_for_subtree(uint64 sub_tin, uint64 sub_tout)
             for (i = 0; i < n_idx; i++)
             {
                 StringInfoData sql;
-                const char    *skip_res = ambit_get_reparenting_res_id();
-                bool           is_subtree = (sub_tin > 0 || sub_tout < (uint64) AMBIT_MAX_TIN);
+                const char    *skip_res;
+                bool           is_subtree;
+
+                if (!ambit_table_has_any_rows(tbls[i]))
+                    continue;
+
+                skip_res = ambit_get_reparenting_res_id();
+                is_subtree = (sub_tin > 0 || sub_tout < (uint64) AMBIT_MAX_TIN);
 
                 /*
                  * For localized subtree moves/respaces, PostgreSQL cannot estimate
@@ -2163,19 +2199,22 @@ ambit_refresh_sort_indexes_for_subtree(uint64 sub_tin, uint64 sub_tout)
                     "SELECT ck.table_regclass::text, ck.key_column, ck.resource_column, "
                     "       ck.col_attnums, ck.col_collations, ck.col_descs, ck.col_nulls_first "
                     "FROM ambit_sys.ckey_indexes ck "
-                    "JOIN pg_catalog.pg_class c ON c.oid = ck.table_regclass",
+                    "JOIN pg_catalog.pg_class c ON c.oid = ck.table_regclass "
+                    "ORDER BY ck.table_regclass, ck.index_name",
                     true, 0);
 
                 if (ret == SPI_OK_SELECT && SPI_processed > 0)
                 {
-                    uint64 n_ck = SPI_processed;
-                    char **ck_tbls = (char **) palloc(sizeof(char *) * n_ck);
-                    char **ck_kcols = (char **) palloc(sizeof(char *) * n_ck);
-                    char **ck_rcols = (char **) palloc(sizeof(char *) * n_ck);
-                    Datum *ck_atts = (Datum *) palloc(sizeof(Datum) * n_ck);
-                    Datum *ck_colls = (Datum *) palloc(sizeof(Datum) * n_ck);
-                    Datum *ck_descs = (Datum *) palloc(sizeof(Datum) * n_ck);
-                    Datum *ck_nfirst = (Datum *) palloc(sizeof(Datum) * n_ck);
+                    uint64      n_ck = SPI_processed;
+                    char      **ck_tbls = (char **) palloc(sizeof(char *) * n_ck);
+                    char      **ck_kcols = (char **) palloc(sizeof(char *) * n_ck);
+                    char      **ck_rcols = (char **) palloc(sizeof(char *) * n_ck);
+                    Datum      *ck_atts = (Datum *) palloc(sizeof(Datum) * n_ck);
+                    Datum      *ck_colls = (Datum *) palloc(sizeof(Datum) * n_ck);
+                    Datum      *ck_descs = (Datum *) palloc(sizeof(Datum) * n_ck);
+                    Datum      *ck_nfirst = (Datum *) palloc(sizeof(Datum) * n_ck);
+                    const char *prev_ck_tbl = NULL;
+                    bool        prev_ck_has_rows = true;
 
                     for (i = 0; i < n_ck; i++)
                     {
@@ -2195,8 +2234,26 @@ ambit_refresh_sort_indexes_for_subtree(uint64 sub_tin, uint64 sub_tout)
                     for (i = 0; i < n_ck; i++)
                     {
                         StringInfoData sql;
-                        const char    *skip_res = ambit_get_reparenting_res_id();
-                        bool           is_subtree = (sub_tin > 0 || sub_tout < (uint64) AMBIT_MAX_TIN);
+                        const char    *skip_res;
+                        bool           is_subtree;
+                        bool           has_rows;
+
+                        if (prev_ck_tbl != NULL && strcmp(prev_ck_tbl, ck_tbls[i]) == 0)
+                        {
+                            has_rows = prev_ck_has_rows;
+                        }
+                        else
+                        {
+                            has_rows = ambit_table_has_any_rows(ck_tbls[i]);
+                            prev_ck_tbl = ck_tbls[i];
+                            prev_ck_has_rows = has_rows;
+                        }
+
+                        if (!has_rows)
+                            continue;
+
+                        skip_res = ambit_get_reparenting_res_id();
+                        is_subtree = (sub_tin > 0 || sub_tout < (uint64) AMBIT_MAX_TIN);
 
                         if (is_subtree)
                             SPI_execute("SET LOCAL enable_seqscan = off", false, 0);

@@ -1,4 +1,4 @@
--- AmbitDB Multi-Org To-Do Schema (AmbitDB v0.6.0 / pg_ambit 1.3 — Track 2B Stock PostgREST + OIDC)
+-- AmbitDB Multi-Org To-Do Schema (AmbitDB v0.7.0 / pg_ambit 1.3 — Track 2B Stock PostgREST + OIDC)
 -- Runs verbatim on Hosted AmbitDB Cloud AND self-hosted AmbitDB + stock PostgREST.
 -- Zero backend code, zero shadow tenants/orgs tables, zero tenant_id/org_id columns,
 -- and zero manual create_sort_index calls (normal B-tree indexes auto-mirror into AmbitSubtreeIndexScan).

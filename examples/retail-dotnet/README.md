@@ -1,4 +1,4 @@
-# AmbitDB Retail .NET 10 Example (`v0.6.0` / `pg_ambit 1.3`)
+# AmbitDB Retail .NET 10 Example (`v0.7.0` / `pg_ambit 1.3`)
 
 This example demonstrates a **.NET 10 Minimal API + EF Core 10** backend (`Retail.Api`) using `AmbitDb.EntityFrameworkCore` against a 6-level retail resource hierarchy (`root -> division -> chain -> region -> store -> product`).
 
@@ -55,7 +55,7 @@ On the exact same database and `ambit.*` hierarchy, `RetailSchema` opts `retail.
 
 ## Running the tests
 
-Start AmbitDB `0.6.0` (for example `docker run -d --name ambitdb -e POSTGRES_HOST_AUTH_METHOD=trust -p 5432:5432 ghcr.io/ross-slaney/ambitdb:0.6.0`) and run MSTest 4:
+Start AmbitDB `0.7.0` (for example `docker run -d --name ambitdb -e POSTGRES_HOST_AUTH_METHOD=trust -p 5432:5432 ghcr.io/ross-slaney/ambitdb:0.7.0`) and run MSTest 4:
 
 ```bash
 dotnet test --project examples/retail-dotnet/Retail.Tests/Retail.Tests.csproj

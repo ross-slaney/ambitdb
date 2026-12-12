@@ -1,4 +1,4 @@
-// Automated E2E + adversarial security suite against real AmbitDB v0.6.0 (pg_ambit 1.3)
+// Automated E2E + adversarial security suite against real AmbitDB v0.7.0 (pg_ambit 1.3)
 // + stock postgrest/postgrest:v12.2.8 + OIDC PKCE (matching oidc-client-ts flow).
 // Verifies the org -> list -> item resource tree with ZERO shadow org/tenant tables,
 // ZERO tenant_id columns, ZERO manual create_sort_index calls, and EXPLAIN-verified
@@ -17,7 +17,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const AMBIT_IMAGE =
   process.env.AMBIT_IMAGE ||
   process.env.AMBITDB_IMAGE ||
-  "ghcr.io/ross-slaney/ambitdb:0.6.0";
+  "ghcr.io/ross-slaney/ambitdb:0.7.0";
 const PGRST_IMAGE = process.env.POSTGREST_IMAGE || "postgrest/postgrest:v12.2.8";
 const SUFFIX = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
 const NET = `ambit-todo-net-${SUFFIX}`;
@@ -95,7 +95,7 @@ async function rest(baseUrl, token, reqPath, init = {}) {
   return { status: res.status, body };
 }
 
-test("Track 2B Resource-tree PostgREST + AmbitDB 0.6.0 OIDC & AmbitSubtreeIndexScan end-to-end", async (t) => {
+test("Track 2B Resource-tree PostgREST + AmbitDB 0.7.0 OIDC & AmbitSubtreeIndexScan end-to-end", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ambit-todo-"));
   const jwksPath = path.join(tmpDir, "jwks.json");
   const oidc = createDevOidcServer({ defaultAudience: "ambitdb:db:local", jwksOutputPath: jwksPath });

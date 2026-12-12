@@ -3,6 +3,7 @@ using AmbitDb.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Npgsql;
+using Retail.Api.Domain;
 
 namespace Retail.Tests;
 
@@ -417,5 +418,103 @@ public sealed class RetailSecurityTests
             await using var rejectedConn = new NpgsqlConnection(directConnStr);
             await rejectedConn.OpenAsync();
         });
+    }
+
+    [TestMethod]
+    public async Task V070_IAmbitResourceEntity_AutoSyncsStoreLifecycle_And_DashboardAndAccessTraceEndpointsWorkEndToEnd()
+    {
+        await using var db = await RetailTestDb.CreateAsync();
+        await db.SeedRetailAsync();
+
+        // 1. Verify IAmbitResourceEntity automatic Add, Move (RegionCode WEST -> EAST), and Delete on Store
+        await using (var ctx = db.CreateDbContext())
+        {
+            var popupStore = new Store
+            {
+                Id = 4,
+                ResourceId = "store:4",
+                Name = "West Pop-Up",
+                RegionCode = "WEST"
+            };
+            ctx.Stores.Add(popupStore);
+            await ctx.SaveChangesAsync();
+
+            var resAdded = await ctx.AmbitResources().SingleAsync(r => r.Id == "store:4");
+            Assert.AreEqual("region:west", resAdded.ParentId);
+            Assert.AreEqual("West Pop-Up", resAdded.Name);
+            Assert.IsTrue(await ctx.AllowsAsync("region_mgr_west", "stores.read", "store:4"));
+
+            // Reparent store:4 from WEST to EAST simply by updating the C# entity property!
+            popupStore.RegionCode = "EAST";
+            popupStore.Name = "East Pop-Up";
+            await ctx.SaveChangesAsync();
+
+            var resMoved = await ctx.AmbitResources().SingleAsync(r => r.Id == "store:4");
+            Assert.AreEqual("region:east", resMoved.ParentId);
+            Assert.AreEqual("East Pop-Up", resMoved.Name);
+            Assert.IsFalse(await ctx.AllowsAsync("region_mgr_west", "stores.read", "store:4"));
+            Assert.IsTrue(await ctx.AllowsAsync("admin_1", "stores.read", "store:4"));
+
+            // Deleting the Store entity deletes the domain row first (no FK violation!) and then deletes store:4 from ambit.resources
+            ctx.Stores.Remove(popupStore);
+            await ctx.SaveChangesAsync();
+            Assert.IsFalse(await ctx.AmbitResources().AnyAsync(r => r.Id == "store:4"));
+
+            // Capability checks
+            Assert.IsTrue(await ctx.HasCapabilityAsync("admin_1", "logins.manage", "root:1"));
+            Assert.IsFalse(await ctx.HasCapabilityAsync("store_mgr_1", "logins.manage", "root:1"));
+            Assert.IsTrue(await ctx.HasCapabilityAsync("store_mgr_1", "products.create", "root:1"));
+        }
+
+        // 2. Dashboard authorization callback fails closed (403) for non-admin & unauthenticated requests
+        var unauthClient = db.As("");
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await unauthClient.HttpClient.GetAsync("/ambit")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await db.As("store_mgr_1").HttpClient.GetAsync("/ambit")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await db.As("store_mgr_1").HttpClient.GetAsync("/ambit/api/tree")).StatusCode);
+
+        // 3. Global admin accesses /ambit HTML console, /ambit/api/tree, /ambit/api/principals, /ambit/api/roles, and /ambit/api/trace
+        var adminHttp = db.As("admin_1").HttpClient;
+
+        var htmlResp = await adminHttp.GetAsync("/ambit");
+        Assert.AreEqual(HttpStatusCode.OK, htmlResp.StatusCode);
+        Assert.AreEqual("text/html", htmlResp.Content.Headers.ContentType?.MediaType);
+        var html = await htmlResp.Content.ReadAsStringAsync();
+        StringAssert.Contains(html, "Retail AmbitDB Console");
+        StringAssert.Contains(html, "Access Trace Tester");
+        Assert.IsTrue(htmlResp.Headers.TryGetValues("Content-Security-Policy", out var cspVals));
+        StringAssert.Contains(string.Join(" ", cspVals), "script-src 'nonce-");
+
+        var rootTreeJson = await adminHttp.GetStringAsync("/ambit/api/tree");
+        StringAssert.Contains(rootTreeJson, "\"id\":\"root:1\"");
+        StringAssert.Contains(rootTreeJson, "\"totalResources\":");
+
+        var regionTreeJson = await adminHttp.GetStringAsync("/ambit/api/tree?parentId=region:west");
+        StringAssert.Contains(regionTreeJson, "\"id\":\"store:1\"");
+        StringAssert.Contains(regionTreeJson, "\"id\":\"store:2\"");
+
+        var principalsJson = await adminHttp.GetStringAsync("/ambit/api/principals?search=maya");
+        StringAssert.Contains(principalsJson, "store_staff_maya");
+
+        var mayaDetailJson = await adminHttp.GetStringAsync("/ambit/api/principals?id=store_staff_maya");
+        StringAssert.Contains(mayaDetailJson, "grp:store_2_staff");
+        StringAssert.Contains(mayaDetailJson, "inheritedGroupGrants");
+
+        var traceAllowedResp = await adminHttp.GetAsync("/ambit/api/trace?principalId=store_staff_maya&permission=products.read&resourceId=store:2");
+        Assert.AreEqual(HttpStatusCode.OK, traceAllowedResp.StatusCode);
+        var traceAllowed = await System.Net.Http.Json.HttpContentJsonExtensions.ReadFromJsonAsync<AmbitAccessTrace>(traceAllowedResp.Content);
+        Assert.IsNotNull(traceAllowed);
+        Assert.IsTrue(traceAllowed.Allowed);
+        CollectionAssert.Contains(traceAllowed.EffectiveGroups.ToList(), "grp:store_2_staff");
+        Assert.AreEqual(5, traceAllowed.AncestorChain.Count); // root:1 -> div:north -> chain:fresh -> region:west -> store:2
+        Assert.AreEqual(1, traceAllowed.MatchingGrants.Count);
+        Assert.AreEqual("grp:store_2_staff", traceAllowed.MatchingGrants[0].ViaGroupId);
+        Assert.AreEqual("store:2", traceAllowed.MatchingGrants[0].GrantedOnResourceId);
+
+        var traceDeniedResp = await adminHttp.GetAsync("/ambit/api/trace?principalId=store_staff_maya&permission=products.delete&resourceId=store:2");
+        Assert.AreEqual(HttpStatusCode.OK, traceDeniedResp.StatusCode);
+        var traceDenied = await System.Net.Http.Json.HttpContentJsonExtensions.ReadFromJsonAsync<AmbitAccessTrace>(traceDeniedResp.Content);
+        Assert.IsNotNull(traceDenied);
+        Assert.IsFalse(traceDenied.Allowed);
+        Assert.IsFalse(string.IsNullOrWhiteSpace(traceDenied.DenialReason));
     }
 }

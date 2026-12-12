@@ -14,6 +14,28 @@ using NpgsqlTypes;
 namespace AmbitDb.EntityFrameworkCore;
 
 /// <summary>
+/// Marker interface for domain entities that carry an AmbitDB <c>ambit.resources.id</c> reference
+/// (either owning their own resource node or borrowing a parent entity's resource ID).
+/// </summary>
+public interface IHasResourceId
+{
+    string ResourceId { get; }
+}
+
+/// <summary>
+/// Domain entity whose lifecycle (<c>Added</c>, <c>Modified</c>, <c>Deleted</c>) is automatically synchronized
+/// with <c>ambit.resources</c> inside the same <see cref="DbContext.SaveChanges()"/> /
+/// <see cref="DbContext.SaveChangesAsync(CancellationToken)"/> database transaction.
+/// </summary>
+public interface IAmbitResourceEntity : IHasResourceId
+{
+    string ResourceType { get; }
+    string? ParentResourceId { get; }
+    string ResourceName => ResourceId;
+    bool IsResourceActive => true;
+}
+
+/// <summary>
 /// Read-only / LINQ-queryable entity mapped to <c>ambit.principals</c>.
 /// Excluded from EF Core migrations when registered via <see cref="AmbitCatalogModelBuilderExtensions.AddAmbitCatalog"/>.
 /// </summary>
@@ -258,7 +280,7 @@ public static class AmbitCatalogModelBuilderExtensions
         this EntityTypeBuilder<TEntity> builder,
         Expression<Func<TEntity, string?>> resourceColumn,
         string? resourceType = null,
-        bool ownsResource = false,
+        bool? ownsResource = null,
         Expression<Func<TEntity, object?>>? parentColumn = null,
         Type? parentEntityType = null,
         string? parentTable = null,
@@ -296,7 +318,7 @@ public static class AmbitCatalogModelBuilderExtensions
         this EntityTypeBuilder<TEntity> builder,
         string? resourceType,
         Expression<Func<TEntity, object?>> parentColumn,
-        bool ownsResource = false,
+        bool? ownsResource = null,
         Type? parentEntityType = null,
         string? parentTable = null,
         string? creatorRoleKey = null,
@@ -333,7 +355,7 @@ public static class AmbitCatalogModelBuilderExtensions
         this EntityTypeBuilder<TEntity> builder,
         string? resourceType = null,
         string? resourceColumnName = null,
-        bool ownsResource = false,
+        bool? ownsResource = null,
         string? parentColumnName = null,
         Type? parentEntityType = null,
         string? parentTable = null,
@@ -398,7 +420,7 @@ public static class AmbitCatalogModelBuilderExtensions
         string? resourcePropertyName,
         string? resourceColumnOverride,
         string? resourceType,
-        bool ownsResource,
+        bool? ownsResource,
         string? parentPropertyName,
         string? parentColumnOverride,
         Type? parentEntityType,
@@ -417,7 +439,8 @@ public static class AmbitCatalogModelBuilderExtensions
         if (!string.IsNullOrWhiteSpace(resourceType))
             builder.HasAnnotation(AmbitModelAnnotations.ResourceType, resourceType);
 
-        builder.HasAnnotation(AmbitModelAnnotations.OwnsResource, ownsResource);
+        if (ownsResource.HasValue)
+            builder.HasAnnotation(AmbitModelAnnotations.OwnsResource, ownsResource.Value);
 
         if (!string.IsNullOrWhiteSpace(parentPropertyName))
             builder.HasAnnotation(AmbitModelAnnotations.ParentPropertyName, parentPropertyName);
@@ -547,6 +570,14 @@ public static class AmbitSchemaExtensions
 
         foreach (var item in resolved)
         {
+            var pTblCheck = new NpgsqlParameter("p_tbl_check", NpgsqlDbType.Text) { Value = item.QualifiedTable };
+            var existsRows = await dbContext.Database
+                .SqlQueryRaw<bool>("SELECT pg_catalog.to_regclass(@p_tbl_check) IS NOT NULL AS \"Value\"", pTblCheck)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (existsRows.Count == 0 || !existsRows[0])
+                continue;
+
             await dbContext.IndexTableAsync(
                 tableName: item.QualifiedTable,
                 resourceColumn: item.ResourceColumn,
@@ -1170,13 +1201,16 @@ public static class AmbitCatalogUnitOfWorkExtensions
         }
     }
 
-    private sealed class EnsureResourceOperation(
+    internal sealed class EnsureResourceOperation(
         string resourceId,
         string resourceType,
         string? parentId,
         string name,
         bool isActive) : IAmbitCatalogOperation
     {
+        public string ResourceId => resourceId;
+        public string? ParentId => parentId;
+
         private DbCommand BuildCommand(DbConnection connection, DbTransaction transaction)
         {
             var cmd = connection.CreateCommand();
@@ -1266,8 +1300,11 @@ public static class AmbitCatalogUnitOfWorkExtensions
         }
     }
 
-    private sealed class DeleteResourceOperation(string resourceId) : IAmbitCatalogOperation
+    internal sealed class DeleteResourceOperation(string resourceId, string? parentId = null) : IAmbitCatalogOperation
     {
+        public string ResourceId => resourceId;
+        public string? ParentId => parentId;
+
         private DbCommand BuildCommand(DbConnection connection, DbTransaction transaction)
         {
             var cmd = connection.CreateCommand();
@@ -1289,6 +1326,217 @@ public static class AmbitCatalogUnitOfWorkExtensions
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
     }
+
+    private enum TopoVisitState
+    {
+        Unvisited = 0,
+        Visiting = 1,
+        Visited = 2
+    }
+
+    internal static AmbitPendingCatalogChanges? StageTrackedResourceEntities(DbContext dbContext)
+    {
+        var trackedEntries = dbContext.ChangeTracker.Entries<IAmbitResourceEntity>().ToList();
+        var hasPreExistingPending = TryGetPending(dbContext, out var existingPending) && existingPending.HasPending;
+
+        if (trackedEntries.Count == 0 && !hasPreExistingPending)
+            return existingPending;
+
+        List<EnsureResourceOperation>? autoEnsures = null;
+        List<DeleteResourceOperation>? autoDeletes = null;
+
+        foreach (var entry in trackedEntries)
+        {
+            if (entry.State is EntityState.Added or EntityState.Modified)
+            {
+                var entity = entry.Entity;
+                if (string.IsNullOrWhiteSpace(entity.ResourceId))
+                {
+                    throw new InvalidOperationException(
+                        $"Entity '{entry.Metadata.ClrType.Name}' implements IAmbitResourceEntity with an empty ResourceId.");
+                }
+
+                if (string.IsNullOrWhiteSpace(entity.ResourceType))
+                {
+                    throw new InvalidOperationException(
+                        $"Entity '{entry.Metadata.ClrType.Name}' ('{entity.ResourceId}') implements IAmbitResourceEntity with an empty ResourceType.");
+                }
+
+                autoEnsures ??= [];
+                autoEnsures.Add(new EnsureResourceOperation(
+                    entity.ResourceId,
+                    entity.ResourceType,
+                    string.IsNullOrWhiteSpace(entity.ParentResourceId) ? null : entity.ParentResourceId,
+                    entity.ResourceName ?? entity.ResourceId,
+                    entity.IsResourceActive));
+            }
+            else if (entry.State == EntityState.Deleted)
+            {
+                var ownsAnnotation = entry.Metadata.FindAnnotation(AmbitModelAnnotations.OwnsResource)?.Value;
+                if (ownsAnnotation is false)
+                    continue;
+
+                var entity = entry.Entity;
+                if (string.IsNullOrWhiteSpace(entity.ResourceId))
+                    continue;
+
+                autoDeletes ??= [];
+                autoDeletes.Add(new DeleteResourceOperation(
+                    entity.ResourceId,
+                    string.IsNullOrWhiteSpace(entity.ParentResourceId) ? null : entity.ParentResourceId));
+            }
+        }
+
+        if (autoEnsures is null && autoDeletes is null && !hasPreExistingPending)
+            return existingPending;
+
+        var pending = existingPending ?? GetOrCreatePending(dbContext);
+
+        // 1. Merge, deduplicate (explicit EnsureResource wins over auto-staged), and topologically sort PreSave ensures
+        //    in parent-before-child order so multi-level entity hierarchies added in one SaveChanges succeed atomically.
+        if (autoEnsures is not null || pending.PreSaveOperations.OfType<EnsureResourceOperation>().Skip(1).Any())
+        {
+            var leadingNonEnsureOps = new List<IAmbitCatalogOperation>();
+            var trailingResourceMutators = new List<IAmbitCatalogOperation>();
+            var explicitEnsures = new Dictionary<string, EnsureResourceOperation>(StringComparer.Ordinal);
+            var insertionOrder = new List<string>();
+
+            foreach (var op in pending.PreSaveOperations)
+            {
+                if (op is EnsureResourceOperation ensureOp)
+                {
+                    if (!explicitEnsures.ContainsKey(ensureOp.ResourceId))
+                        insertionOrder.Add(ensureOp.ResourceId);
+                    explicitEnsures[ensureOp.ResourceId] = ensureOp;
+                }
+                else if (op is MoveResourceOperation or SetResourceActiveOperation)
+                {
+                    trailingResourceMutators.Add(op);
+                }
+                else
+                {
+                    leadingNonEnsureOps.Add(op);
+                }
+            }
+
+            var mergedEnsures = new Dictionary<string, EnsureResourceOperation>(explicitEnsures, StringComparer.Ordinal);
+            if (autoEnsures is not null)
+            {
+                foreach (var autoOp in autoEnsures)
+                {
+                    if (explicitEnsures.ContainsKey(autoOp.ResourceId))
+                        continue;
+
+                    if (!mergedEnsures.ContainsKey(autoOp.ResourceId))
+                        insertionOrder.Add(autoOp.ResourceId);
+                    mergedEnsures[autoOp.ResourceId] = autoOp;
+                }
+            }
+
+            var sortedEnsures = TopologicalSortParentFirst(
+                insertionOrder,
+                mergedEnsures,
+                static op => op.ParentId);
+
+            pending.PreSaveOperations.Clear();
+            pending.PreSaveOperations.AddRange(leadingNonEnsureOps);
+            pending.PreSaveOperations.AddRange(sortedEnsures);
+            pending.PreSaveOperations.AddRange(trailingResourceMutators);
+        }
+
+        // 2. Merge, deduplicate, and topologically sort PostSave DeleteResource operations in child-before-parent order
+        //    so children are deleted after domain rows are removed and before parent resources are removed.
+        if (autoDeletes is not null)
+        {
+            var ensuredIds = new HashSet<string>(
+                pending.PreSaveOperations.OfType<EnsureResourceOperation>().Select(o => o.ResourceId),
+                StringComparer.Ordinal);
+
+            var nonDeletePostOps = new List<IAmbitCatalogOperation>();
+            var mergedDeletes = new Dictionary<string, DeleteResourceOperation>(StringComparer.Ordinal);
+            var deleteOrder = new List<string>();
+
+            foreach (var op in pending.PostSaveOperations)
+            {
+                if (op is DeleteResourceOperation delOp)
+                {
+                    if (!mergedDeletes.ContainsKey(delOp.ResourceId))
+                        deleteOrder.Add(delOp.ResourceId);
+                    mergedDeletes[delOp.ResourceId] = delOp;
+                }
+                else
+                {
+                    nonDeletePostOps.Add(op);
+                }
+            }
+
+            foreach (var autoDel in autoDeletes)
+            {
+                if (ensuredIds.Contains(autoDel.ResourceId))
+                    continue;
+
+                if (!mergedDeletes.ContainsKey(autoDel.ResourceId))
+                {
+                    deleteOrder.Add(autoDel.ResourceId);
+                    mergedDeletes[autoDel.ResourceId] = autoDel;
+                }
+                else if (mergedDeletes[autoDel.ResourceId].ParentId is null && autoDel.ParentId is not null)
+                {
+                    mergedDeletes[autoDel.ResourceId] = autoDel;
+                }
+            }
+
+            var parentFirstDeletes = TopologicalSortParentFirst(
+                deleteOrder,
+                mergedDeletes,
+                static op => op.ParentId);
+            parentFirstDeletes.Reverse();
+
+            pending.PostSaveOperations.Clear();
+            pending.PostSaveOperations.AddRange(nonDeletePostOps);
+            pending.PostSaveOperations.AddRange(parentFirstDeletes);
+        }
+
+        return pending;
+    }
+
+    private static List<TOp> TopologicalSortParentFirst<TOp>(
+        IReadOnlyList<string> idsInOrder,
+        IReadOnlyDictionary<string, TOp> opsById,
+        Func<TOp, string?> getParentId)
+    {
+        var result = new List<TOp>(opsById.Count);
+        var state = new Dictionary<string, TopoVisitState>(opsById.Count, StringComparer.Ordinal);
+
+        void Visit(string id)
+        {
+            if (state.TryGetValue(id, out var s))
+            {
+                if (s is TopoVisitState.Visited or TopoVisitState.Visiting)
+                    return;
+            }
+
+            if (!opsById.TryGetValue(id, out var op))
+                return;
+
+            state[id] = TopoVisitState.Visiting;
+            var parentId = getParentId(op);
+            if (!string.IsNullOrWhiteSpace(parentId)
+                && !string.Equals(parentId, id, StringComparison.Ordinal)
+                && opsById.ContainsKey(parentId))
+            {
+                Visit(parentId);
+            }
+
+            state[id] = TopoVisitState.Visited;
+            result.Add(op);
+        }
+
+        foreach (var id in idsInOrder)
+            Visit(id);
+
+        return result;
+    }
 }
 
 /// <summary>
@@ -1306,7 +1554,14 @@ public sealed class AmbitSaveChangesInterceptor : SaveChangesInterceptor
         InterceptionResult<int> result)
     {
         var db = eventData.Context;
-        if (db is null || !AmbitCatalogUnitOfWorkExtensions.TryGetPending(db, out var pending) || !pending.HasPending)
+        if (db is null)
+            return base.SavingChanges(eventData, result);
+
+        AmbitCatalogUnitOfWorkExtensions.TryGetPending(db, out var pending);
+        if (pending is null || !pending.InRetryWrapper)
+            pending = AmbitCatalogUnitOfWorkExtensions.StageTrackedResourceEntities(db);
+
+        if (pending is null || !pending.HasPending)
             return base.SavingChanges(eventData, result);
 
         if (!pending.InRetryWrapper && db.Database.CurrentTransaction is null)
@@ -1371,7 +1626,14 @@ public sealed class AmbitSaveChangesInterceptor : SaveChangesInterceptor
         CancellationToken cancellationToken = default)
     {
         var db = eventData.Context;
-        if (db is null || !AmbitCatalogUnitOfWorkExtensions.TryGetPending(db, out var pending) || !pending.HasPending)
+        if (db is null)
+            return await base.SavingChangesAsync(eventData, result, cancellationToken).ConfigureAwait(false);
+
+        AmbitCatalogUnitOfWorkExtensions.TryGetPending(db, out var pending);
+        if (pending is null || !pending.InRetryWrapper)
+            pending = AmbitCatalogUnitOfWorkExtensions.StageTrackedResourceEntities(db);
+
+        if (pending is null || !pending.HasPending)
             return await base.SavingChangesAsync(eventData, result, cancellationToken).ConfigureAwait(false);
 
         if (!pending.InRetryWrapper && db.Database.CurrentTransaction is null)

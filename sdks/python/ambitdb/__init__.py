@@ -1,5 +1,5 @@
 """
-ambitdb v0.6.0 — Thin Python client for AmbitDB (pg_ambit 1.3+).
+ambitdb v0.7.0 — Thin Python client for AmbitDB (pg_ambit 1.3+).
 
 Supports both synchronous and asynchronous psycopg v3 connections and connection pools
 (including tuple_row, dict_row, and namedtuple_row factories) with zero runtime bloat.
@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Any, Generic, TypeVar
 from urllib.parse import quote, urlsplit, urlunsplit
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",

@@ -1,4 +1,4 @@
-# AmbitDB To-Do (`v0.6.0` · Track 2B — Stock PostgREST + OIDC, Zero Backend)
+# AmbitDB To-Do (`v0.7.0` · Track 2B — Stock PostgREST + OIDC, Zero Backend)
 
 A multi-org React to-do application with **zero custom backend code**, **zero AmbitDB client SDKs**, and **zero `tenant_id` / `org_id` columns**.
 
@@ -66,7 +66,7 @@ Every AmbitDB Cloud database automatically comes with a hosted stock PostgREST e
 
 ## Option 2 — Run locally (self-hosted Docker Compose)
 
-Starts `ghcr.io/ross-slaney/ambitdb:0.6.0`, stock `postgrest/postgrest:v12.2.8`, a local OIDC dev stub (`local/dev-oidc`), and Vite with two pre-seeded organizations (**Acme Corp** and **Globex Corp**):
+Starts `ghcr.io/ross-slaney/ambitdb:0.7.0`, stock `postgrest/postgrest:v12.2.8`, a local OIDC dev stub (`local/dev-oidc`), and Vite with two pre-seeded organizations (**Acme Corp** and **Globex Corp**):
 
 ```bash
 npm run dev:local

@@ -1,4 +1,4 @@
--- AmbitDB v0.6.0 (pg_ambit 1.3) FastAPI + React Example Schema & Seed Data
+-- AmbitDB v0.7.0 (pg_ambit 1.3) FastAPI + React Example Schema & Seed Data
 -- Track 1 — Stateless Backend Mode:
 --   • Single normal PostgreSQL DATABASE_URL pool (zero RLS policies, zero set_principal, zero delegate roles)
 --   • Normal CREATE INDEX declarations automatically mirrored into Subtree-Aware Sort+Bloom GiST indexes

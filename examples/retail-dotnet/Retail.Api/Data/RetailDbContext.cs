@@ -29,7 +29,6 @@ public sealed class RetailDbContext(DbContextOptions<RetailDbContext> options) :
             entity.HasAmbitResource(
                 resourceColumn: e => e.ResourceId,
                 resourceType: "store",
-                ownsResource: false,
                 allowedParents: ["region"]);
         });
 

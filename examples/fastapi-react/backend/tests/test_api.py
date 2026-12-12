@@ -1,4 +1,4 @@
-"""Integration tests for AmbitDB v0.6.0 Track 1 Stateless FastAPI backend."""
+"""Integration tests for AmbitDB v0.7.0 Track 1 Stateless FastAPI backend."""
 
 from __future__ import annotations
 

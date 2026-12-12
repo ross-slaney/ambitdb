@@ -364,6 +364,45 @@ app.MapDelete("/api/principals/{targetPrincipalId}/db-login", async (
     return Results.Ok(new RevokedPrincipalLoginResponse(targetPrincipalId, revokedCount));
 });
 
+// ============================================================================
+// Access Trace Diagnostics & Embedded /ambit Admin Console
+// ============================================================================
+
+app.MapGet("/api/access-trace", async (
+    string permission,
+    string resourceId,
+    string? targetPrincipalId,
+    HttpContext http,
+    RetailDbContext db,
+    CancellationToken ct) =>
+{
+    if (!TryGetPrincipalId(http, out var callerId))
+        return Results.Unauthorized();
+
+    var subjectToTrace = string.IsNullOrWhiteSpace(targetPrincipalId) ? callerId : targetPrincipalId.Trim();
+    if (!string.Equals(subjectToTrace, callerId, StringComparison.Ordinal)
+        && !await db.AllowsAsync(callerId, "grants.manage", resourceId, ct))
+    {
+        return ForbiddenResult();
+    }
+
+    var trace = await db.TraceAccessAsync(subjectToTrace, permission, resourceId, ct);
+    return Results.Ok(trace);
+});
+
+app.MapAmbitDashboard<RetailDbContext>("/ambit", options =>
+{
+    options.Title = "Retail AmbitDB Console";
+    options.AuthorizationCallback = async http =>
+    {
+        if (!TryGetPrincipalId(http, out var callerId))
+            return false;
+
+        var db = http.RequestServices.GetRequiredService<RetailDbContext>();
+        return await db.AllowsAsync(callerId, "grants.manage", "root:1", http.RequestAborted);
+    };
+});
+
 app.Run();
 
 public sealed record CreateProductRequest(

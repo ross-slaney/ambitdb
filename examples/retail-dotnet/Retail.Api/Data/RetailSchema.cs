@@ -23,18 +23,60 @@ public static class RetailSchema
             """,
             ct);
 
-        // 1. 6-level resource hierarchy types: root -> division -> chain -> region -> store -> product
-        await db.DefineResourceTypeAsync("root", [], ct);
-        await db.DefineResourceTypeAsync("division", ["root"], ct);
-        await db.DefineResourceTypeAsync("chain", ["division"], ct);
-        await db.DefineResourceTypeAsync("region", ["chain"], ct);
-        await db.DefineResourceTypeAsync("store", ["region"], ct);
-        await db.DefineResourceTypeAsync("product", ["store"], ct);
-
-        // 2. Create domain tables + normal B-tree indexes from RetailDbContext, then register
-        //    Track 1 resource tables (retail.stores & retail.products) via ambit.index_table() (ZERO RLS).
+        // 1. Create domain tables + normal B-tree indexes from RetailDbContext, then idempotently seed
+        //    the 6-level resource hierarchy types, permissions, roles, root resource, and Track 1
+        //    Subtree-Aware Sort+Bloom GiST indexes via SeedAmbitAsync() (ZERO RLS on primary tables).
         await db.Database.EnsureCreatedAsync(ct);
-        await db.EnsureAmbitSchemaAsync(ct);
+
+        await db.SeedAmbitAsync(seed =>
+        {
+            seed.ResourceType("root", "Global Retail Root", [])
+                .ResourceType("division", "Retail Division", ["root"])
+                .ResourceType("chain", "Store Chain", ["division"])
+                .ResourceType("region", "Geographic Region", ["chain"])
+                .ResourceType("store", "Retail Store", ["region"])
+                .ResourceType("product", "Store Product", ["store"]);
+
+            seed.Permission("stores.read", "View store metadata", resourceType: "store")
+                .Permission("products.read", "View products", resourceType: "product")
+                .Permission("products.create", "Create products in a store", resourceType: "store")
+                .Permission("products.update_price", "Update product price", resourceType: "product")
+                .Permission("products.update_details", "Update product details", resourceType: "product")
+                .Permission("products.delete", "Delete products", resourceType: "product")
+                .Permission("grants.manage", "Manage role grants on a resource")
+                .Permission("groups.manage", "Manage global group memberships", resourceType: "root")
+                .Permission("logins.manage", "Mint or revoke per-principal Postgres logins", resourceType: "root");
+
+            seed.Role("admin", "Global Administrator").Can(
+                "stores.read",
+                "products.read",
+                "products.create",
+                "products.update_price",
+                "products.update_details",
+                "products.delete",
+                "grants.manage",
+                "groups.manage",
+                "logins.manage");
+
+            seed.Role("region_manager", "Region Manager").Can(
+                "stores.read",
+                "products.read",
+                "products.create",
+                "products.update_price",
+                "products.update_details",
+                "products.delete",
+                "grants.manage");
+
+            seed.Role("store_manager", "Store Manager").Can(
+                "stores.read",
+                "products.read",
+                "products.create",
+                "products.update_price");
+
+            seed.Role("product_viewer", "Product Viewer").Can("products.read");
+
+            seed.EnsureRootResource(rootId: "root:1", rootType: "root", name: "Global Retail");
+        }, ct);
 
         // Add resource_id FK constraints to ambit.resources(id) idempotently for referential integrity.
         await db.Database.ExecuteSqlRawAsync(
@@ -66,54 +108,6 @@ public static class RetailSchema
                 END IF;
             END $$;
             """,
-            ct);
-
-        // 3. Roles & permissions
-        await db.DefineRoleAsync(
-            "admin",
-            [
-                "stores.read",
-                "products.read",
-                "products.create",
-                "products.update_price",
-                "products.update_details",
-                "products.delete",
-                "grants.manage",
-                "groups.manage",
-                "logins.manage"
-            ],
-            "Global Administrator",
-            ct);
-
-        await db.DefineRoleAsync(
-            "region_manager",
-            [
-                "stores.read",
-                "products.read",
-                "products.create",
-                "products.update_price",
-                "products.update_details",
-                "products.delete",
-                "grants.manage"
-            ],
-            "Region Manager",
-            ct);
-
-        await db.DefineRoleAsync(
-            "store_manager",
-            [
-                "stores.read",
-                "products.read",
-                "products.create",
-                "products.update_price"
-            ],
-            "Store Manager",
-            ct);
-
-        await db.DefineRoleAsync(
-            "product_viewer",
-            ["products.read"],
-            "Product Viewer",
             ct);
 
         // 4. Opt ONLY retail.inventory_snapshots into Track 2A (ambit.protect_table) so store managers,

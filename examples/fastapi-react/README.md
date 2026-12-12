@@ -1,4 +1,4 @@
-# AmbitDB FastAPI + React Example (`v0.6.0` / Track 1 Stateless Backend Mode)
+# AmbitDB FastAPI + React Example (`v0.7.0` / Track 1 Stateless Backend Mode)
 
 This example shows a **Python FastAPI** backend and **React** frontend running against AmbitDB (`pg_ambit 1.3`) in **Track 1 — Stateless Backend Mode** using plain `psycopg` (psycopg3) and `psycopg_pool`.
 
@@ -38,7 +38,7 @@ The React UI sends an `X-Demo-User` header as a local stand-in for authenticatio
 
 ## Quickstart with Docker Compose
 
-Start AmbitDB `0.6.0`, the FastAPI backend, and the Vite React frontend with one command:
+Start AmbitDB `0.7.0`, the FastAPI backend, and the Vite React frontend with one command:
 
 ```bash
 docker compose up --build
@@ -54,7 +54,7 @@ Open [http://localhost:5173](http://localhost:5173) in your browser. The API lis
 
 ## Running the `pytest` suite & frontend build
 
-With AmbitDB `0.6.0` listening on `localhost:5432` (or override `ADMIN_SERVER_URL`):
+With AmbitDB `0.7.0` listening on `localhost:5432` (or override `ADMIN_SERVER_URL`):
 
 ```bash
 cd examples/fastapi-react/backend
